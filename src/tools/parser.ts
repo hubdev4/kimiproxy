@@ -18,8 +18,8 @@ export interface ParserResult {
 export class StreamingToolParser {
   private buffer = '';
   private insideTool = false;
-  private TOOL_START = '[TOOL_CALL]';
-  private TOOL_END = '[/TOOL_CALL]';
+  private TOOL_START = '<tool_call';
+  private TOOL_END = '</tool_call';
   private emittedToolCallCount = 0;
 
   /**
