@@ -169,12 +169,10 @@ function buildPersistentPrompt(
     }
   }
 
-  // If there are tools, include the tool definitions (Kimi needs them every turn
-  // since we can't inject them into its native context)
+  // On delta turns, do NOT re-send tool definitions — Kimi already has them
+  // from the first message in the persistent session. Re-sending 59K of tool
+  // JSON every turn is wasteful and can confuse the model.
   let systemPrompt = '';
-  if (tools && tools.length > 0) {
-    systemPrompt = buildToolSystemPrompt(tools, toolChoice);
-  }
 
   devLog('session.delta_prompt', {
     convKey,
