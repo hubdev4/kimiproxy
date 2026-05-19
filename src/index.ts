@@ -17,10 +17,47 @@ import { fetchKimiModels } from './services/kimi.ts';
 import * as dotenv from 'dotenv';
 import { initPlaywright, BrowserType } from './services/playwright.ts';
 import { networkInterfaces } from 'os';
+import { execSync } from 'child_process';
+import { readFileSync } from 'fs';
 
 dotenv.config();
 
 export const app = new Hono();
+
+const startedAt = new Date().toISOString();
+
+function safeExec(command: string): string | null {
+  try {
+    return execSync(command, { cwd: process.cwd(), stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim() || null;
+  } catch {
+    return null;
+  }
+}
+
+function readPackageVersion(): string {
+  try {
+    const raw = readFileSync(new URL('../package.json', import.meta.url), 'utf8');
+    return JSON.parse(raw).version || 'unknown';
+  } catch {
+    return 'unknown';
+  }
+}
+
+function getRuntimeInfo() {
+  const gitCommit = process.env.KIMIPROXY_BUILD_SHA || safeExec('git rev-parse --short HEAD');
+  const dirty = safeExec('git status --short');
+  return {
+    name: 'kimiproxy',
+    version: readPackageVersion(),
+    startedAt,
+    pid: process.pid,
+    cwd: process.cwd(),
+    git: {
+      commit: gitCommit,
+      dirty: Boolean(dirty),
+    },
+  };
+}
 
 app.use('*', cors());
 
@@ -46,8 +83,11 @@ app.use('/v1/*', async (c, next) => {
   return bearerAuth({ token: apiKey })(c, next);
 });
 
-// Basic health check
-app.get('/health', (c) => c.json({ status: 'ok' }));
+// Basic health/version checks. Include runtime metadata so restart verification
+// can distinguish the current listener from a stale process that survived a
+// failed restart.
+app.get('/health', (c) => c.json({ status: 'ok', ...getRuntimeInfo() }));
+app.get('/version', (c) => c.json(getRuntimeInfo()));
 
 // OpenAI compatible routes
 app.post('/v1/chat/completions', chatCompletions);

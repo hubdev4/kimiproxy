@@ -173,6 +173,8 @@ console.log(completion.choices[0].message.content);
 
 ## 📁 Estrutura do Projeto
 
+Documentação operacional de projeto, versionamento, endpoints `/health`/`/version` e checklist de release: [`PROJECT.md`](PROJECT.md).
+
 ```
 kimiproxy/
 ├── src/

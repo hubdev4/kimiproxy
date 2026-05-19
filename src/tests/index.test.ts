@@ -16,7 +16,14 @@ test('Health check endpoint returns status ok', async () => {
   assert.strictEqual(res.status, 200);
   
   const body = await res.json();
-  assert.deepStrictEqual(body, { status: 'ok' });
+  assert.strictEqual(body.status, 'ok');
+  assert.strictEqual(body.name, 'kimiproxy');
+  assert.strictEqual(typeof body.version, 'string');
+  assert.strictEqual(typeof body.startedAt, 'string');
+  assert.strictEqual(typeof body.pid, 'number');
+  assert.strictEqual(typeof body.cwd, 'string');
+  assert.ok(body.git);
+  assert.strictEqual(typeof body.git.dirty, 'boolean');
 });
 
 test('Models endpoint returns k2d6 and fallback models', async () => {
