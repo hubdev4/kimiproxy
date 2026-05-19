@@ -17,6 +17,8 @@ interface KimiChatState {
   parentMessageId: string | null;
   lastSeenMessageCount: number;
   lastSeenRoles: string[];
+  consecutiveToolOnlyResponses?: number;
+  lastPromptHash?: string;
 }
 
 const chatStates: Record<string, KimiChatState> = (globalThis as any)._kimiChatStates || {};
@@ -38,7 +40,14 @@ export function getChatState(convKey: string): KimiChatState | undefined {
 
 export function setChatState(convKey: string, state: KimiChatState) {
   chatStates[convKey] = state;
-  devLog('session.state_updated', { convKey, chatId: state.chatId ? '[present]' : '[none]', parentMsgId: state.parentMessageId ? '[present]' : null, lastMsgCount: state.lastSeenMessageCount });
+  devLog('session.state_updated', {
+    convKey,
+    chatId: state.chatId ? '[present]' : '[none]',
+    parentMsgId: state.parentMessageId ? '[present]' : null,
+    lastMsgCount: state.lastSeenMessageCount,
+    consecutiveToolOnlyResponses: state.consecutiveToolOnlyResponses || 0,
+    lastPromptHash: state.lastPromptHash || null,
+  });
 }
 
 export function clearChatState(convKey: string) {

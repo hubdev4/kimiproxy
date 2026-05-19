@@ -297,3 +297,120 @@ test('Chat Completions endpoint - Non-streaming (stream: false)', async () => {
     await closePlaywright();
   }
 });
+
+
+test('Chat Completions caps tool calls in non-streaming responses', async () => {
+  const originalFetch = globalThis.fetch;
+  const originalLimit = process.env.KIMIPROXY_MAX_TOOL_CALLS_PER_RESPONSE;
+  process.env.KIMIPROXY_MAX_TOOL_CALLS_PER_RESPONSE = '3';
+
+  const toolBlocks = Array.from({ length: 5 }, (_, i) =>
+    `<tool_call>{"name":"tool_${i}","arguments":{"i":${i}}}</tool_call>`
+  ).join('');
+
+  globalThis.fetch = async (input: any) => {
+    const url = typeof input === 'string' ? input : input.url;
+    if (url.includes('/Chat')) {
+      const stream = new ReadableStream({
+        start(c) {
+          c.enqueue(encodeConnectRequest({ op: 'set', mask: 'chat.lastRequest', chat: { id: 'cap-chat' } }));
+          c.enqueue(encodeConnectRequest({ op: 'set', mask: 'message', message: { role: 'assistant', id: 'cap-msg' } }));
+          c.enqueue(encodeConnectRequest({ op: 'set', mask: 'block.text', block: { text: { content: toolBlocks } } }));
+          c.close();
+        }
+      });
+      return new Response(stream, { status: 200 });
+    }
+    return originalFetch(input);
+  };
+
+  await initPlaywright(false);
+  try {
+    const res = await app.fetch(new Request('http://localhost/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model: 'k2d6',
+        messages: [{ role: 'user', content: 'cap non-streaming tool calls' }],
+        stream: false
+      })
+    }));
+
+    assert.strictEqual(res.status, 200);
+    const body = await res.json();
+    assert.strictEqual(body.choices[0].finish_reason, 'tool_calls');
+    assert.strictEqual(body.choices[0].message.tool_calls.length, 3);
+    assert.deepStrictEqual(
+      body.choices[0].message.tool_calls.map((tc: any) => tc.function.name),
+      ['tool_0', 'tool_1', 'tool_2']
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+    if (originalLimit === undefined) delete process.env.KIMIPROXY_MAX_TOOL_CALLS_PER_RESPONSE;
+    else process.env.KIMIPROXY_MAX_TOOL_CALLS_PER_RESPONSE = originalLimit;
+    await closePlaywright();
+  }
+});
+
+test('Chat Completions loop guard stops after consecutive tool-only responses', async () => {
+  const originalFetch = globalThis.fetch;
+  const originalToolOnlyLimit = process.env.KIMIPROXY_MAX_CONSECUTIVE_TOOL_ONLY_RESPONSES;
+  process.env.KIMIPROXY_MAX_CONSECUTIVE_TOOL_ONLY_RESPONSES = '2';
+  let chatFetches = 0;
+
+  globalThis.fetch = async (input: any) => {
+    const url = typeof input === 'string' ? input : input.url;
+    if (url.includes('/Chat')) {
+      chatFetches++;
+      const stream = new ReadableStream({
+        start(c) {
+          c.enqueue(encodeConnectRequest({ op: 'set', mask: 'chat.lastRequest', chat: { id: 'guard-chat' } }));
+          c.enqueue(encodeConnectRequest({ op: 'set', mask: 'message', message: { role: 'assistant', id: `guard-msg-${chatFetches}` } }));
+          c.enqueue(encodeConnectRequest({ op: 'set', mask: 'block.text', block: { text: { content: '<tool_call>{"name":"repeat_tool","arguments":{}}</tool_call>' } } }));
+          c.close();
+        }
+      });
+      return new Response(stream, { status: 200 });
+    }
+    return originalFetch(input);
+  };
+
+  await initPlaywright(false);
+  try {
+    const firstUser = { role: 'user', content: 'loop guard same conversation seed' };
+    const assistantToolCall = {
+      role: 'assistant',
+      content: null,
+      tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'repeat_tool', arguments: '{}' } }]
+    };
+    const toolResult = { role: 'tool', tool_call_id: 'call_1', name: 'repeat_tool', content: '{}' };
+
+    async function post(messages: any[]) {
+      return app.fetch(new Request('http://localhost/v1/chat/completions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model: 'k2d6', messages, stream: false })
+      }));
+    }
+
+    const res1 = await post([firstUser]);
+    assert.strictEqual(res1.status, 200);
+    assert.strictEqual((await res1.json()).choices[0].finish_reason, 'tool_calls');
+
+    const res2 = await post([firstUser, assistantToolCall, toolResult]);
+    assert.strictEqual(res2.status, 200);
+    assert.strictEqual((await res2.json()).choices[0].finish_reason, 'tool_calls');
+
+    const res3 = await post([firstUser, assistantToolCall, toolResult, assistantToolCall, toolResult]);
+    assert.strictEqual(res3.status, 200);
+    const body3 = await res3.json();
+    assert.strictEqual(body3.choices[0].finish_reason, 'stop');
+    assert.match(body3.choices[0].message.content, /loop guard stopped/i);
+    assert.strictEqual(chatFetches, 2, 'preflight guard should block before a third upstream request');
+  } finally {
+    globalThis.fetch = originalFetch;
+    if (originalToolOnlyLimit === undefined) delete process.env.KIMIPROXY_MAX_CONSECUTIVE_TOOL_ONLY_RESPONSES;
+    else process.env.KIMIPROXY_MAX_CONSECUTIVE_TOOL_ONLY_RESPONSES = originalToolOnlyLimit;
+    await closePlaywright();
+  }
+});

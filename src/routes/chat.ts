@@ -95,6 +95,29 @@ function cleanPauseMessage(text: string): string {
   return cleaned.trim();
 }
 
+function getPositiveIntEnv(name: string, fallback: number): number {
+  const raw = process.env[name];
+  if (!raw) return fallback;
+  const parsed = Number.parseInt(raw, 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+function maxConsecutiveToolOnlyResponses(): number {
+  return getPositiveIntEnv('KIMIPROXY_MAX_CONSECUTIVE_TOOL_ONLY_RESPONSES', 8);
+}
+
+function maxToolCallsPerResponse(): number {
+  return getPositiveIntEnv('KIMIPROXY_MAX_TOOL_CALLS_PER_RESPONSE', 8);
+}
+
+function isToolOnlyResponse(toolCallCount: number, text: string, reasoning: string): boolean {
+  return toolCallCount > 0 && text.trim().length === 0 && reasoning.trim().length === 0;
+}
+
+function loopGuardMessage(limit: number): string {
+  return `KimiProxy loop guard stopped the response after ${limit} consecutive tool-only responses. Please retry with a smaller step or inspect the tool-call loop.`;
+}
+
 // ---------------------------------------------------------------------------
 // Helpers to extract content from OpenAI messages
 // ---------------------------------------------------------------------------
@@ -348,6 +371,88 @@ export async function chatCompletions(c: Context) {
     // Combine system + user prompt (on first message, include full context;
     // on subsequent, only the delta + tool definitions)
     const finalPrompt = systemPrompt ? `${systemPrompt}\n${rawPrompt}` : rawPrompt;
+    const promptHash = hashText(finalPrompt);
+    const toolCallLimit = maxToolCallsPerResponse();
+    const toolOnlyLimit = maxConsecutiveToolOnlyResponses();
+    const state = getChatState(convKey);
+    const existingConsecutiveToolOnlyResponses = state?.consecutiveToolOnlyResponses || 0;
+
+    if (existingConsecutiveToolOnlyResponses >= toolOnlyLimit) {
+      const guardText = loopGuardMessage(toolOnlyLimit);
+      devLog('chat.loop_guard.preflight_blocked', {
+        requestId,
+        convKey,
+        promptHash,
+        previousPromptHash: state?.lastPromptHash || null,
+        consecutiveToolOnlyResponses: existingConsecutiveToolOnlyResponses,
+        limit: toolOnlyLimit,
+      });
+
+      if (!isStream) {
+        return c.json({
+          id: 'chatcmpl-' + uuidv4(),
+          object: 'chat.completion',
+          created: Math.floor(Date.now() / 1000),
+          model: body.model,
+          choices: [
+            {
+              index: 0,
+              message: { role: 'assistant', content: guardText },
+              logprobs: null,
+              finish_reason: 'stop',
+            },
+          ],
+          usage: {
+            prompt_tokens: Math.ceil(finalPrompt.length / 3.5),
+            completion_tokens: Math.ceil(guardText.length / 3.5),
+            total_tokens: Math.ceil((finalPrompt.length + guardText.length) / 3.5),
+          },
+        });
+      }
+
+      c.header('Content-Type', 'text/event-stream');
+      c.header('Cache-Control', 'no-cache');
+      c.header('Connection', 'keep-alive');
+      return honoStream(c, async (streamWriter: any) => {
+        const completionId = 'chatcmpl-' + uuidv4();
+        const writeEvent = async (data: any) => {
+          await streamWriter.write(`data: ${JSON.stringify(data)}\n\n`);
+        };
+        const makeChoice = (delta: any, finishReason: string | null = null) => ({
+          index: 0,
+          delta,
+          logprobs: null,
+          finish_reason: finishReason,
+        });
+        await writeEvent({
+          id: completionId,
+          object: 'chat.completion.chunk',
+          created: Math.floor(Date.now() / 1000),
+          model: body.model,
+          choices: [makeChoice({ role: 'assistant', content: '' })],
+        });
+        await writeEvent({
+          id: completionId,
+          object: 'chat.completion.chunk',
+          created: Math.floor(Date.now() / 1000),
+          model: body.model,
+          choices: [makeChoice({ content: guardText })],
+        });
+        await writeEvent({
+          id: completionId,
+          object: 'chat.completion.chunk',
+          created: Math.floor(Date.now() / 1000),
+          model: body.model,
+          choices: [makeChoice({}, 'stop')],
+          usage: {
+            prompt_tokens: Math.ceil(finalPrompt.length / 3.5),
+            completion_tokens: Math.ceil(guardText.length / 3.5),
+            total_tokens: Math.ceil((finalPrompt.length + guardText.length) / 3.5),
+          },
+        });
+        await streamWriter.write('data: [DONE]\n\n');
+      });
+    }
 
     devLog('chat.request.received', {
       requestId,
@@ -361,12 +466,14 @@ export async function chatCompletions(c: Context) {
       isFirstMessage,
       convKey,
       promptChars: finalPrompt.length,
-      promptHash: hashText(finalPrompt),
+      promptHash,
+      toolCallLimit,
+      maxConsecutiveToolOnlyResponses: toolOnlyLimit,
+      existingConsecutiveToolOnlyResponses,
       promptSnippet: snippet(finalPrompt, 500),
     });
 
     // --- Determine which chat to use ---
-    const state = getChatState(convKey);
     let chatId: string | null | undefined = undefined; // undefined = let getKimiHeaders decide
     let parentId: string | null | undefined = undefined;
 
@@ -419,6 +526,7 @@ export async function chatCompletions(c: Context) {
 
       let autoContinueTurns = 0;
       const MAX_AUTO_CONTINUE_TURNS = 5;
+      let lastAssistantMessageId = '';
 
       while (autoContinueTurns < MAX_AUTO_CONTINUE_TURNS) {
         const res = await consumeKimiStream(currentStream, toolParser, currentUiSessionId);
@@ -426,15 +534,24 @@ export async function chatCompletions(c: Context) {
         reasoningBuffer += res.reasoningBuffer;
         toolCallsOut.push(...res.toolCallsOut);
         currentUiSessionId = res.uiSessionId;
+        lastAssistantMessageId = res.assistantMessageId || lastAssistantMessageId;
 
-        // Update persistent state with the chat ID we got back
-        if (currentUiSessionId) {
-          setChatState(convKey, {
-            chatId: currentUiSessionId,
-            parentMessageId: res.assistantMessageId || null,
-            lastSeenMessageCount: messages.length,
-            lastSeenRoles: messages.map((m: any) => m.role),
+        devLog('chat.tool_calls.non_streaming_turn', {
+          requestId,
+          turn: autoContinueTurns,
+          toolCallCount: res.toolCallsOut.length,
+          toolCallNames: res.toolCallsOut.map((tc) => tc.function?.name || '[unknown]'),
+        });
+
+        if (toolCallsOut.length > toolCallLimit) {
+          devLog('chat.tool_calls.limit_reached_non_streaming', {
+            requestId,
+            limit: toolCallLimit,
+            totalParsed: toolCallsOut.length,
+            emittedToolNames: toolCallsOut.slice(0, toolCallLimit).map((tc) => tc.function?.name || '[unknown]'),
+            droppedToolNames: toolCallsOut.slice(toolCallLimit).map((tc) => tc.function?.name || '[unknown]'),
           });
+          break;
         }
 
         if (isPausedMessage(res.textBuffer)) {
@@ -464,6 +581,43 @@ export async function chatCompletions(c: Context) {
         break;
       }
 
+      const parsedToolCallNames = toolCallsOut.map((tc) => tc.function?.name || '[unknown]');
+      const droppedToolCalls = toolCallsOut.length > toolCallLimit ? toolCallsOut.slice(toolCallLimit) : [];
+      if (droppedToolCalls.length > 0) {
+        toolCallsOut.length = toolCallLimit;
+      }
+      const emittedToolCallNames = toolCallsOut.map((tc) => tc.function?.name || '[unknown]');
+      const toolOnly = isToolOnlyResponse(toolCallsOut.length, textBuffer, reasoningBuffer);
+      const consecutiveToolOnlyResponses = toolOnly
+        ? (state?.consecutiveToolOnlyResponses || 0) + 1
+        : 0;
+      const loopGuardTriggered = toolOnly && consecutiveToolOnlyResponses > toolOnlyLimit;
+
+      if (currentUiSessionId) {
+        setChatState(convKey, {
+          chatId: currentUiSessionId,
+          parentMessageId: lastAssistantMessageId || null,
+          lastSeenMessageCount: messages.length,
+          lastSeenRoles: messages.map((m: any) => m.role),
+          consecutiveToolOnlyResponses,
+          lastPromptHash: promptHash,
+        });
+      }
+
+      if (loopGuardTriggered) {
+        const guardText = loopGuardMessage(toolOnlyLimit);
+        devLog('chat.loop_guard.triggered', {
+          requestId,
+          convKey,
+          promptHash,
+          consecutiveToolOnlyResponses,
+          limit: toolOnlyLimit,
+          toolCallNames: parsedToolCallNames,
+        });
+        toolCallsOut.length = 0;
+        textBuffer = guardText;
+      }
+
       const usage = {
         prompt_tokens: Math.ceil(finalPrompt.length / 3.5),
         completion_tokens: Math.ceil((reasoningBuffer.length + textBuffer.length) / 3.5),
@@ -480,7 +634,11 @@ export async function chatCompletions(c: Context) {
         stream: false,
         contentChars: textBuffer.length,
         reasoningChars: reasoningBuffer.length,
-        toolCalls: toolCallsOut.map((tc) => tc.function?.name),
+        toolCalls: emittedToolCallNames,
+        droppedToolCalls: droppedToolCalls.map((tc) => tc.function?.name || '[unknown]'),
+        parsedToolCalls: parsedToolCallNames,
+        consecutiveToolOnlyResponses,
+        loopGuardTriggered,
         finishReason: toolCallsOut.length ? 'tool_calls' : 'stop',
       });
 
@@ -540,13 +698,17 @@ export async function chatCompletions(c: Context) {
       let textStreamBuffer = '';
       const BUFFER_WINDOW = 200;
       let totalToolCallsEmitted = 0;
+      let totalToolCallsParsed = 0;
       let lastToolParserEmittedCount = 0;
+      const streamedToolCallNames: string[] = [];
+      const droppedStreamToolCallNames: string[] = [];
 
       while (autoContinueTurns < MAX_AUTO_CONTINUE_TURNS) {
         const reader = currentStream.getReader();
         const parser = new ConnectStreamParser();
         const toolParser = new StreamingToolParser();
         let currentTurnHasPause = false;
+        let currentTurnToolCallsParsed = 0;
 
         while (true) {
           const { done, value } = await reader.read();
@@ -597,6 +759,30 @@ export async function chatCompletions(c: Context) {
               }
 
               for (const tc of toolCalls) {
+                currentTurnToolCallsParsed++;
+                totalToolCallsParsed++;
+                const toolName = tc.name || '[unknown]';
+                if (totalToolCallsEmitted >= toolCallLimit) {
+                  droppedStreamToolCallNames.push(toolName);
+                  devLog('chat.tool_call.dropped_streaming', {
+                    requestId,
+                    name: toolName,
+                    parsedIndex: totalToolCallsParsed - 1,
+                    limit: toolCallLimit,
+                  });
+                  continue;
+                }
+
+                const toolIndex = totalToolCallsEmitted;
+                totalToolCallsEmitted++;
+                streamedToolCallNames.push(toolName);
+                devLog('chat.tool_call.streamed', {
+                  requestId,
+                  name: toolName,
+                  index: toolIndex,
+                  parsedIndex: totalToolCallsParsed - 1,
+                });
+
                 await writeEvent({
                   id: completionId,
                   object: 'chat.completion.chunk',
@@ -606,11 +792,7 @@ export async function chatCompletions(c: Context) {
                     makeChoice({
                       tool_calls: [
                         {
-                          index:
-                            totalToolCallsEmitted +
-                            toolParser.getEmittedToolCallCount() -
-                            toolCalls.length +
-                            toolCalls.indexOf(tc),
+                          index: toolIndex,
                           id: tc.id,
                           type: 'function',
                           function: { name: tc.name, arguments: JSON.stringify(tc.arguments) },
@@ -628,6 +810,32 @@ export async function chatCompletions(c: Context) {
         const { text: remainingText, toolCalls: remainingToolCalls } = toolParser.flush();
         if (remainingText) textStreamBuffer += remainingText;
         for (const tc of remainingToolCalls) {
+          currentTurnToolCallsParsed++;
+          totalToolCallsParsed++;
+          const toolName = tc.name || '[unknown]';
+          if (totalToolCallsEmitted >= toolCallLimit) {
+            droppedStreamToolCallNames.push(toolName);
+            devLog('chat.tool_call.dropped_streaming', {
+              requestId,
+              name: toolName,
+              parsedIndex: totalToolCallsParsed - 1,
+              limit: toolCallLimit,
+              fromFlush: true,
+            });
+            continue;
+          }
+
+          const toolIndex = totalToolCallsEmitted;
+          totalToolCallsEmitted++;
+          streamedToolCallNames.push(toolName);
+          devLog('chat.tool_call.streamed', {
+            requestId,
+            name: toolName,
+            index: toolIndex,
+            parsedIndex: totalToolCallsParsed - 1,
+            fromFlush: true,
+          });
+
           await writeEvent({
             id: completionId,
             object: 'chat.completion.chunk',
@@ -637,11 +845,7 @@ export async function chatCompletions(c: Context) {
               makeChoice({
                 tool_calls: [
                   {
-                    index:
-                      totalToolCallsEmitted +
-                      toolParser.getEmittedToolCallCount() -
-                      remainingToolCalls.length +
-                      remainingToolCalls.indexOf(tc),
+                    index: toolIndex,
                     id: tc.id,
                     type: 'function',
                     function: { name: tc.name, arguments: JSON.stringify(tc.arguments) },
@@ -652,7 +856,7 @@ export async function chatCompletions(c: Context) {
           });
         }
 
-        lastToolParserEmittedCount = toolParser.getEmittedToolCallCount();
+        lastToolParserEmittedCount = currentTurnToolCallsParsed;
 
         if (isPausedMessage(textStreamBuffer)) {
           currentTurnHasPause = true;
@@ -661,7 +865,6 @@ export async function chatCompletions(c: Context) {
 
         if (currentTurnHasPause) {
           console.log(`[AutoContinue] Pause detected (streaming). Turn ${autoContinueTurns + 1}...`);
-          totalToolCallsEmitted += lastToolParserEmittedCount;
 
           let retries = 3;
           let nextStream: ReadableStream | null = null;
@@ -696,8 +899,22 @@ export async function chatCompletions(c: Context) {
           });
           textStreamBuffer = '';
         }
-        totalToolCallsEmitted += lastToolParserEmittedCount;
         break;
+      }
+
+      const streamingToolOnly = isToolOnlyResponse(totalToolCallsEmitted, textBuffer, reasoningBuffer);
+      const streamingConsecutiveToolOnlyResponses = streamingToolOnly
+        ? (state?.consecutiveToolOnlyResponses || 0) + 1
+        : 0;
+      if (streamingToolOnly && streamingConsecutiveToolOnlyResponses >= toolOnlyLimit) {
+        devLog('chat.loop_guard.threshold_reached_streaming', {
+          requestId,
+          convKey,
+          promptHash,
+          consecutiveToolOnlyResponses: streamingConsecutiveToolOnlyResponses,
+          limit: toolOnlyLimit,
+          toolCallNames: streamedToolCallNames,
+        });
       }
 
       // Update persistent session state with chat ID and message count
@@ -707,6 +924,8 @@ export async function chatCompletions(c: Context) {
           parentMessageId: assistantMessageId || null,
           lastSeenMessageCount: messages.length,
           lastSeenRoles: messages.map((m: any) => m.role),
+          consecutiveToolOnlyResponses: streamingConsecutiveToolOnlyResponses,
+          lastPromptHash: promptHash,
         });
       }
 
@@ -724,6 +943,11 @@ export async function chatCompletions(c: Context) {
         contentChars: textBuffer.length,
         reasoningChars: reasoningBuffer.length,
         totalToolCallsEmitted,
+        totalToolCallsParsed,
+        toolCallNames: streamedToolCallNames,
+        droppedToolCallNames: droppedStreamToolCallNames,
+        toolCallLimit,
+        consecutiveToolOnlyResponses: streamingConsecutiveToolOnlyResponses,
         finishReason: finalFinishReason,
         chatId: currentUiSessionId || '[none]',
       });
