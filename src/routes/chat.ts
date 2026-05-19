@@ -3,16 +3,29 @@
  * Project: kimiproxy
  * Author: Pedro Farias
  * Created: 2026-05-09
+ *
+ * Persistent-session mode: reuses the same Kimi chat across requests,
+ * sending only the new (delta) message instead of the full history.
  */
 
 import { Context } from 'hono';
 import { stream as honoStream } from 'hono/streaming';
 import { v4 as uuidv4 } from 'uuid';
-import { createKimiStream, updateSessionParent } from '../services/kimi.ts';
+import {
+  createKimiStream,
+  updateSessionParent,
+  deriveConversationKey,
+  getChatState,
+  setChatState,
+  clearChatState,
+} from '../services/kimi.ts';
 import { OpenAIRequest } from '../utils/types.ts';
 import { StreamingToolParser } from '../tools/parser.ts';
+import { devLog, hashText, snippet } from '../utils/logger.ts';
 
-// Parser dedicated for Kimi's Connect/gRPC-Web stream format
+// ---------------------------------------------------------------------------
+// Connect/gRPC-Web stream parser
+// ---------------------------------------------------------------------------
 class ConnectStreamParser {
   private buffer: Uint8Array = new Uint8Array(0);
 
@@ -27,11 +40,13 @@ class ConnectStreamParser {
 
     while (this.buffer.length >= 5) {
       const flags = this.buffer[0];
-      const length = (this.buffer[1] << 24) | (this.buffer[2] << 16) | (this.buffer[3] << 8) | this.buffer[4];
+      const length =
+        (this.buffer[1] << 24) |
+        (this.buffer[2] << 16) |
+        (this.buffer[3] << 8) |
+        this.buffer[4];
 
-      if (this.buffer.length < 5 + length) {
-        break; // Chunk not fully loaded yet
-      }
+      if (this.buffer.length < 5 + length) break;
 
       const payload = this.buffer.slice(5, 5 + length);
       this.buffer = this.buffer.slice(5 + length);
@@ -41,47 +56,204 @@ class ConnectStreamParser {
         try {
           messages.push(JSON.parse(jsonStr));
         } catch (e) {
-          console.error("Failed to parse Connect JSON:", e, jsonStr);
+          console.error('Failed to parse Connect JSON:', e, jsonStr);
         }
       } else if (flags === 0x02) {
-        console.log("[ConnectStreamParser] End of stream trailers.");
+        console.log('[ConnectStreamParser] End of stream trailers.');
       }
     }
-
     return messages;
   }
 }
 
+// ---------------------------------------------------------------------------
+// Pause detection (Kimi tool-call limit)
+// ---------------------------------------------------------------------------
 const PAUSE_PATTERNS = [
   /maximum number of tool calls/i,
   /reached the maximum number of tool/i,
-  /Type [‘'"]continue[’'"] to resume/i,
+  /Type ['"]continue['"] to resume/i,
   /número máximo de chamadas de ferramenta/i,
-  /Digite [‘'"]continue[’'"] para retomar/i,
-  /limite máximo de chamadas/i
+  /Digite ['"]continue['"] para retomar/i,
+  /limite máximo de chamadas/i,
 ];
 
 function isPausedMessage(text: string): boolean {
-  return PAUSE_PATTERNS.some(pattern => pattern.test(text));
+  return PAUSE_PATTERNS.some((p) => p.test(text));
 }
 
 function cleanPauseMessage(text: string): string {
   let cleaned = text;
   const phrasesToRemove = [
-    /This task paused because Kimi reached the maximum number of tool calls for a single message\.\s*Type [‘'"]continue[’'"] to resume the task\./gi,
-    /Esta tarefa foi pausada porque o Kimi atingiu o número máximo de chamadas de ferramenta para uma única mensagem\.\s*Digite [‘'"]continue[’'"] para retomar a tarefa\./gi,
-    /This task paused because Kimi reached the maximum number of tool calls for a single message\.\s*Type [‘'"]continue[’'"] to resume\./gi,
+    /This task paused because Kimi reached the maximum number of tool calls for a single message\.\s*Type ['"]continue['"] to resume the task\./gi,
+    /Esta tarefa foi pausada porque o Kimi atingiu o número máximo de chamadas de ferramenta para uma única mensagem\.\s*Digite ['"]continue['"] para retomar a tarefa\./gi,
+    /This task paused because Kimi reached the maximum number of tool calls for a single message\.\s*Type ['"]continue['"] to resume\./gi,
     /This task paused because Kimi reached.*/gi,
-    /Esta tarefa foi pausada porque.*/gi
+    /Esta tarefa foi pausada porque.*/gi,
   ];
-
-  for (const regex of phrasesToRemove) {
-    cleaned = cleaned.replace(regex, '');
-  }
-
+  for (const regex of phrasesToRemove) cleaned = cleaned.replace(regex, '');
   return cleaned.trim();
 }
 
+// ---------------------------------------------------------------------------
+// Helpers to extract content from OpenAI messages
+// ---------------------------------------------------------------------------
+function extractContent(msg: any): string {
+  if (Array.isArray(msg.content)) {
+    return msg.content.map((c: any) => c.text || JSON.stringify(c)).join('\n');
+  }
+  if (typeof msg.content === 'object' && msg.content !== null) {
+    return JSON.stringify(msg.content);
+  }
+  return msg.content || '';
+}
+
+// ---------------------------------------------------------------------------
+// Delta builder — figures out what's NEW in the message list since last request
+// ---------------------------------------------------------------------------
+
+/**
+ * Build a prompt to send to Kimi in persistent-session mode.
+ *
+ * - First request (no prior state): sends system prompt + first user message.
+ * - Subsequent requests: sends ONLY the new messages since the last response.
+ *   - If last was a tool_calls response: sends tool results + any new user msg.
+ *   - If last was a stop response: sends only the new user message.
+ *
+ * Returns { prompt, isFirstMessage, systemPrompt }
+ */
+function buildPersistentPrompt(
+  messages: any[],
+  tools: any[],
+  toolChoice: any,
+  convKey: string,
+): { prompt: string; isFirstMessage: boolean; systemPrompt: string } {
+  const state = getChatState(convKey);
+
+  // No prior state → first message in this conversation
+  if (!state) {
+    const result = buildFullPrompt(messages, tools, toolChoice);
+    devLog('session.first_message', { convKey, promptChars: result.prompt.length, systemChars: result.systemPrompt.length });
+    return { ...result, isFirstMessage: true };
+  }
+
+  // We have prior state — find the delta
+  const prevCount = state.lastSeenMessageCount;
+
+  // If message count hasn't grown, or shrunk (new conversation), start fresh
+  if (messages.length <= prevCount) {
+    devLog('session.message_count_unchanged', { convKey, prevCount, currentCount: messages.length });
+    clearChatState(convKey);
+    const result = buildFullPrompt(messages, tools, toolChoice);
+    return { ...result, isFirstMessage: true };
+  }
+
+  // Extract only the new messages
+  const newMessages = messages.slice(prevCount);
+
+  let prompt = '';
+  for (const msg of newMessages) {
+    const contentStr = extractContent(msg);
+    if (msg.role === 'user') {
+      prompt += `User: ${contentStr}\n\n`;
+    } else if (msg.role === 'tool' || msg.role === 'function') {
+      prompt += `Tool Response (${msg.name || 'tool'}): ${contentStr}\n\n`;
+    } else if (msg.role === 'assistant') {
+      // Usually shouldn't have new assistant messages from Hermes,
+      // but handle gracefully
+      let assistantContent = contentStr;
+      if ((msg as any).reasoning_content) {
+        assistantContent = `Thinking:\n${(msg as any).reasoning_content}\n\n${assistantContent}`;
+      }
+      prompt += `Assistant: ${assistantContent.trim()}\n\n`;
+    }
+  }
+
+  // If there are tools, include the tool definitions (Kimi needs them every turn
+  // since we can't inject them into its native context)
+  let systemPrompt = '';
+  if (tools && tools.length > 0) {
+    systemPrompt = buildToolSystemPrompt(tools, toolChoice);
+  }
+
+  devLog('session.delta_prompt', {
+    convKey,
+    prevCount,
+    newCount: newMessages.length,
+    newRoles: newMessages.map((m: any) => m.role),
+    promptChars: prompt.length,
+    chatId: state.chatId ? '[present]' : '[none]',
+  });
+
+  return { prompt, isFirstMessage: false, systemPrompt };
+}
+
+/**
+ * Build a full concatenated prompt (used for first messages and fallback).
+ */
+function buildFullPrompt(
+  messages: any[],
+  tools: any[],
+  toolChoice: any,
+): { prompt: string; systemPrompt: string } {
+  let prompt = '';
+  let systemPrompt = '';
+
+  for (const msg of messages) {
+    const contentStr = extractContent(msg);
+    if (msg.role === 'system') {
+      systemPrompt += contentStr + '\n\n';
+    } else if (msg.role === 'user') {
+      prompt += `User: ${contentStr}\n\n`;
+    } else if (msg.role === 'assistant') {
+      let assistantContent = contentStr;
+      if ((msg as any).reasoning_content) {
+        assistantContent = `Thinking:\n${(msg as any).reasoning_content}\n\n${assistantContent}`;
+      }
+      if (msg.tool_calls && Array.isArray(msg.tool_calls)) {
+        for (const tc of msg.tool_calls) {
+          let args = tc.function?.arguments || '{}';
+          if (typeof args !== 'string') args = JSON.stringify(args);
+          assistantContent += `\n[TOOL_CALL]{"name": "${tc.function?.name}", "arguments": ${args}}[/TOOL_CALL]`;
+        }
+      }
+      prompt += `Assistant: ${assistantContent.trim()}\n\n`;
+    } else if (msg.role === 'tool' || msg.role === 'function') {
+      prompt += `Tool Response (${msg.name || 'tool'}): ${contentStr}\n\n`;
+    }
+  }
+
+  if (tools && tools.length > 0) {
+    systemPrompt += buildToolSystemPrompt(tools, toolChoice);
+  }
+
+  return { prompt, systemPrompt };
+}
+
+function buildToolSystemPrompt(tools: any[], toolChoice: any): string {
+  const formattedTools = tools.map((t: any) => {
+    if (t.type === 'function') {
+      return {
+        name: t.function.name,
+        description: t.function.description || '',
+        parameters: t.function.parameters,
+      };
+    }
+    return t;
+  });
+  const toolsJson = JSON.stringify(formattedTools, null, 2);
+
+  let result = `\n\n# TOOLS AVAILABLE\nYou have access to the following tools:\n${toolsJson}\n\n# TOOL CALLING FORMAT (MANDATORY)\nTo use a tool, you MUST output a JSON object wrapped EXACTLY in these tags:\n[TOOL_CALL]\n{"name": "tool_name", "arguments": {"param_name": "value"}}\n[/TOOL_CALL]\n\nEXAMPLE OF MULTIPLE TOOL CALLS:\n[TOOL_CALL]\n{"name": "read_file", "arguments": {"path": "file1.txt"}}\n[/TOOL_CALL]\n[TOOL_CALL]\n{"name": "read_file", "arguments": {"path": "file2.txt"}}\n[/TOOL_CALL]\n\nCRITICAL RULES:\n1. ONLY use the tags above for tool calling. NEVER output raw JSON without tags.\n2. You can call multiple tools by outputting multiple [TOOL_CALL] blocks consecutively.\n3. Do NOT output any other text (explanations, chat, etc.) after your [TOOL_CALL] blocks. Wait for the user to provide the tool response.\n4. The JSON inside the tags MUST be valid and include ALL required braces and the "arguments" field.\n5. If you need to use a tool, do it IMMEDIATELY without preamble.\n\n`;
+
+  if (toolChoice && typeof toolChoice === 'object' && toolChoice.function) {
+    result += `CRITICAL: You MUST call the tool "${toolChoice.function.name}" in this response.\n\n`;
+  }
+  return result;
+}
+
+// ---------------------------------------------------------------------------
+// Stream consumer (reused by non-streaming path and auto-continue)
+// ---------------------------------------------------------------------------
 interface StreamConsumptionResult {
   textBuffer: string;
   reasoningBuffer: string;
@@ -93,7 +265,7 @@ interface StreamConsumptionResult {
 async function consumeKimiStream(
   stream: ReadableStream,
   toolParser: StreamingToolParser,
-  initialUiSessionId: string
+  initialUiSessionId: string,
 ): Promise<StreamConsumptionResult> {
   const reader = stream.getReader();
   const parser = new ConnectStreamParser();
@@ -112,18 +284,15 @@ async function consumeKimiStream(
       if (msg.op === 'set' && msg.mask === 'chat.lastRequest' && msg.chat?.id) {
         uiSessionId = msg.chat.id;
       }
-
       if (msg.op === 'set' && msg.mask === 'message' && msg.message) {
         if (msg.message.role === 'assistant' && msg.message.id) {
           assistantMessageId = msg.message.id;
           updateSessionParent(uiSessionId, assistantMessageId);
         }
       }
-
       if (msg.block?.think?.content) {
         reasoningBuffer += msg.block.think.content;
       }
-
       if (msg.block?.text?.content) {
         const textChunk = msg.block.text.content;
         const { text, toolCalls } = toolParser.feed(textChunk);
@@ -132,10 +301,7 @@ async function consumeKimiStream(
           toolCallsOut.push({
             id: tc.id,
             type: 'function',
-            function: {
-              name: tc.name,
-              arguments: JSON.stringify(tc.arguments)
-            }
+            function: { name: tc.name, arguments: JSON.stringify(tc.arguments) },
           });
         }
       }
@@ -143,121 +309,108 @@ async function consumeKimiStream(
   }
 
   const { text: remainingText, toolCalls: remainingToolCalls } = toolParser.flush();
-  if (remainingText) {
-    textBuffer += remainingText;
-  }
+  if (remainingText) textBuffer += remainingText;
   for (const tc of remainingToolCalls) {
     toolCallsOut.push({
       id: tc.id,
       type: 'function',
-      function: {
-        name: tc.name,
-        arguments: JSON.stringify(tc.arguments)
-      }
+      function: { name: tc.name, arguments: JSON.stringify(tc.arguments) },
     });
   }
 
-  return {
-    textBuffer,
-    reasoningBuffer,
-    toolCallsOut,
-    assistantMessageId,
-    uiSessionId
-  };
+  return { textBuffer, reasoningBuffer, toolCallsOut, assistantMessageId, uiSessionId };
 }
 
+// ---------------------------------------------------------------------------
+// Main handler
+// ---------------------------------------------------------------------------
 export async function chatCompletions(c: Context) {
+  const requestId = uuidv4();
   try {
     const body: OpenAIRequest = await c.req.json();
     const isStream = body.stream ?? false;
-    
-    // Extract the prompt
-    let prompt = '';
     const messages = body.messages || [];
-    let systemPrompt = '';
-    
-    for (let i = 0; i < messages.length; i++) {
-      const msg = messages[i];
-      let contentStr = '';
-      if (Array.isArray(msg.content)) {
-        contentStr = msg.content.map((c: any) => c.text || JSON.stringify(c)).join('\n');
-      } else if (typeof msg.content === 'object' && msg.content !== null) {
-        contentStr = JSON.stringify(msg.content);
-      } else {
-        contentStr = msg.content || '';
-      }
-
-      if (msg.role === 'system') {
-        systemPrompt += contentStr + '\n\n';
-      } else if (msg.role === 'user') {
-        prompt += `User: ${contentStr}\n\n`;
-      } else if (msg.role === 'assistant') {
-        let assistantContent = contentStr;
-        if ((msg as any).reasoning_content) {
-          assistantContent = `<think>\n${(msg as any).reasoning_content}\n</think>\n${assistantContent}`;
-        }
-        if (msg.tool_calls && Array.isArray(msg.tool_calls)) {
-           for (const tc of msg.tool_calls) {
-              let args = tc.function?.arguments || '{}';
-              if (typeof args !== 'string') args = JSON.stringify(args);
-              assistantContent += `\n<tool_call>{"name": "${tc.function?.name}", "arguments": ${args}}</tool_call>`;
-           }
-        }
-        prompt += `Assistant: ${assistantContent.trim()}\n\n`;
-      } else if (msg.role === 'tool' || msg.role === 'function') {
-        prompt += `Tool Response (${msg.name || 'tool'}): ${contentStr}\n\n`;
-      }
-    }
-
-    // Inject tools instructions
     const bodyAny = body as any;
-    if (bodyAny.tools && Array.isArray(bodyAny.tools) && bodyAny.tools.length > 0) {
-      // Better formatting for tools
-      const formattedTools = bodyAny.tools.map((t: any) => {
-        if (t.type === 'function') {
-          return {
-            name: t.function.name,
-            description: t.function.description || '',
-            parameters: t.function.parameters
-          };
-        }
-        return t;
-      });
-      const toolsJson = JSON.stringify(formattedTools, null, 2);
-      
-      systemPrompt += `\n\n# TOOLS AVAILABLE\nYou have access to the following tools:\n${toolsJson}\n\n# TOOL CALLING FORMAT (MANDATORY)\nTo use a tool, you MUST output a JSON object wrapped EXACTLY in these tags:\n<tool_call>\n{"name": "tool_name", "arguments": {"param_name": "value"}}\n</tool_call>\n\nEXAMPLE OF MULTIPLE TOOL CALLS:\n<tool_call>\n{"name": "read_file", "arguments": {"path": "file1.txt"}}\n</tool_call>\n<tool_call>\n{"name": "read_file", "arguments": {"path": "file2.txt"}}\n</tool_call>\n\nCRITICAL RULES:\n1. ONLY use the tags above for tool calling. NEVER output raw JSON without tags.\n2. You can call multiple tools by outputting multiple <tool_call> blocks consecutively.\n3. Do NOT output any other text (explanations, chat, etc.) after your <tool_call> blocks. Wait for the user to provide the tool response.\n4. The JSON inside the tags MUST be valid and include ALL required braces and the "arguments" field.\n5. If you need to use a tool, do it IMMEDIATELY without preamble.\n\n`;
-      
-      if (bodyAny.tool_choice && typeof bodyAny.tool_choice === 'object' && bodyAny.tool_choice.function) {
-        const forcedTool = bodyAny.tool_choice.function.name;
-        systemPrompt += `CRITICAL: You MUST call the tool "${forcedTool}" in this response.\n\n`;
-      }
+    const tools = Array.isArray(bodyAny.tools) ? bodyAny.tools : [];
+    const toolChoice = bodyAny.tool_choice || null;
+    const isThinkingModel = body.model.includes('thinking');
+    const isNewSession = !messages.some((m) => m.role === 'assistant');
+
+    // Derive conversation key from first user message
+    const convKey = deriveConversationKey(messages);
+
+    // Build prompt — delta if session exists, full if first message
+    const { prompt: rawPrompt, isFirstMessage, systemPrompt } = buildPersistentPrompt(
+      messages,
+      tools,
+      toolChoice,
+      convKey,
+    );
+
+    // Combine system + user prompt (on first message, include full context;
+    // on subsequent, only the delta + tool definitions)
+    const finalPrompt = systemPrompt ? `${systemPrompt}\n${rawPrompt}` : rawPrompt;
+
+    devLog('chat.request.received', {
+      requestId,
+      model: body.model,
+      stream: isStream,
+      messageCount: messages.length,
+      roles: messages.map((m: any) => m.role),
+      toolCount: tools.length,
+      isThinkingModel,
+      isNewSession,
+      isFirstMessage,
+      convKey,
+      promptChars: finalPrompt.length,
+      promptHash: hashText(finalPrompt),
+      promptSnippet: snippet(finalPrompt, 500),
+    });
+
+    // --- Determine which chat to use ---
+    const state = getChatState(convKey);
+    let chatId: string | null | undefined = undefined; // undefined = let getKimiHeaders decide
+    let parentId: string | null | undefined = undefined;
+
+    if (state && !isFirstMessage) {
+      // Reuse existing chat session
+      chatId = state.chatId;
+      parentId = state.parentMessageId;
+    } else if (isFirstMessage && isNewSession) {
+      // Brand new conversation — force new chat
+      chatId = null;
+      parentId = null;
     }
 
-    const finalPrompt = systemPrompt ? `${systemPrompt}\n${prompt}` : prompt;
-
-    const isThinkingModel = body.model.includes('thinking');
-    const isNewSession = !messages.some(m => m.role === 'assistant');
-
-    // Empty response retry logic
+    // --- Connect to upstream ---
     let stream: ReadableStream;
     let uiSessionId = '';
     let retries = 3;
     while (retries > 0) {
       try {
-        const result = await createKimiStream(finalPrompt, isThinkingModel, body.model, isNewSession ? null : undefined);
+        devLog('chat.upstream.attempt', { requestId, attempt: 4 - retries, retriesRemaining: retries - 1, chatId: chatId ? '[present]' : '[new]' });
+        const result = await createKimiStream(finalPrompt, isThinkingModel, body.model, parentId, chatId);
         stream = result.stream;
         uiSessionId = result.uiSessionId;
-        break; // Success
+        devLog('chat.upstream.connected', { requestId, uiSessionId: uiSessionId ? '[present]' : '[empty]' });
+        break;
       } catch (err: any) {
         retries--;
-        if (retries === 0) throw err;
-        await new Promise(r => setTimeout(r, 1000));
+        devLog('chat.upstream.attempt_failed', { requestId, message: err?.message || String(err), retriesLeft: retries });
+        if (retries === 0) {
+          // Session might be stale — clear it so next request starts fresh
+          clearChatState(convKey);
+          throw err;
+        }
+        await new Promise((r) => setTimeout(r, 1000));
       }
     }
 
     const completionId = 'chatcmpl-' + uuidv4();
 
-    // 1. Non-streaming completions
+    // =======================================================================
+    // 1. NON-STREAMING
+    // =======================================================================
     if (!isStream) {
       const toolParser = new StreamingToolParser();
       let reasoningBuffer = '';
@@ -265,7 +418,7 @@ export async function chatCompletions(c: Context) {
       const toolCallsOut: any[] = [];
       let currentStream = stream!;
       let currentUiSessionId = uiSessionId;
-      
+
       let autoContinueTurns = 0;
       const MAX_AUTO_CONTINUE_TURNS = 5;
 
@@ -275,29 +428,35 @@ export async function chatCompletions(c: Context) {
         reasoningBuffer += res.reasoningBuffer;
         toolCallsOut.push(...res.toolCallsOut);
         currentUiSessionId = res.uiSessionId;
-        
+
+        // Update persistent state with the chat ID we got back
+        if (currentUiSessionId) {
+          setChatState(convKey, {
+            chatId: currentUiSessionId,
+            parentMessageId: res.assistantMessageId || null,
+            lastSeenMessageCount: messages.length,
+            lastSeenRoles: messages.map((m: any) => m.role),
+          });
+        }
+
         if (isPausedMessage(res.textBuffer)) {
-          // Clean the pause message from the buffer
           textBuffer = cleanPauseMessage(textBuffer);
-          
-          console.log(`[AutoContinue] Pause detected in non-streaming response. Auto-continuing turn ${autoContinueTurns + 1}...`);
-          
-          // Request "continue"
+          console.log(`[AutoContinue] Pause detected (non-streaming). Turn ${autoContinueTurns + 1}...`);
+
           let retries = 3;
           let nextStream: ReadableStream | null = null;
           while (retries > 0) {
             try {
-              const result = await createKimiStream('continue', isThinkingModel, body.model, undefined);
+              const result = await createKimiStream('continue', isThinkingModel, body.model, undefined, currentUiSessionId);
               nextStream = result.stream;
               currentUiSessionId = result.uiSessionId;
               break;
             } catch (err: any) {
               retries--;
               if (retries === 0) throw err;
-              await new Promise(r => setTimeout(r, 1000));
+              await new Promise((r) => setTimeout(r, 1000));
             }
           }
-          
           if (nextStream) {
             currentStream = nextStream;
             autoContinueTurns++;
@@ -315,25 +474,38 @@ export async function chatCompletions(c: Context) {
 
       const message: any = { role: 'assistant', content: toolCallsOut.length ? null : textBuffer };
       if (reasoningBuffer) message.reasoning_content = reasoningBuffer;
-      if (toolCallsOut.length) toolCallsOut.forEach((tc, idx) => tc.index = idx);
+      if (toolCallsOut.length) toolCallsOut.forEach((tc, idx) => (tc.index = idx));
       if (toolCallsOut.length) message.tool_calls = toolCallsOut;
+
+      devLog('chat.response.complete', {
+        requestId,
+        stream: false,
+        contentChars: textBuffer.length,
+        reasoningChars: reasoningBuffer.length,
+        toolCalls: toolCallsOut.map((tc) => tc.function?.name),
+        finishReason: toolCallsOut.length ? 'tool_calls' : 'stop',
+      });
 
       return c.json({
         id: completionId,
         object: 'chat.completion',
         created: Math.floor(Date.now() / 1000),
         model: body.model,
-        choices: [{
-          index: 0,
-          message,
-          logprobs: null,
-          finish_reason: toolCallsOut.length ? 'tool_calls' : 'stop'
-        }],
-        usage
+        choices: [
+          {
+            index: 0,
+            message,
+            logprobs: null,
+            finish_reason: toolCallsOut.length ? 'tool_calls' : 'stop',
+          },
+        ],
+        usage,
       });
     }
 
-    // 2. Streaming completions
+    // =======================================================================
+    // 2. STREAMING
+    // =======================================================================
     c.header('Content-Type', 'text/event-stream');
     c.header('Cache-Control', 'no-cache');
     c.header('Connection', 'keep-alive');
@@ -347,7 +519,7 @@ export async function chatCompletions(c: Context) {
         index: 0,
         delta,
         logprobs: null,
-        finish_reason: finishReason
+        finish_reason: finishReason,
       });
 
       // Send initial chunk
@@ -356,10 +528,10 @@ export async function chatCompletions(c: Context) {
         object: 'chat.completion.chunk',
         created: Math.floor(Date.now() / 1000),
         model: body.model,
-        choices: [makeChoice({ role: 'assistant', content: '' })]
+        choices: [makeChoice({ role: 'assistant', content: '' })],
       });
 
-      let currentStream = stream;
+      let currentStream = stream!;
       let currentUiSessionId = uiSessionId;
       let autoContinueTurns = 0;
       const MAX_AUTO_CONTINUE_TURNS = 5;
@@ -368,7 +540,7 @@ export async function chatCompletions(c: Context) {
       let textBuffer = '';
       let assistantMessageId = '';
       let textStreamBuffer = '';
-      const BUFFER_WINDOW = 200; // Hold back 200 chars to cover the pause message length
+      const BUFFER_WINDOW = 200;
       let totalToolCallsEmitted = 0;
       let lastToolParserEmittedCount = 0;
 
@@ -384,12 +556,9 @@ export async function chatCompletions(c: Context) {
 
           const chunks = parser.feed(value);
           for (const msg of chunks) {
-            // Extract session chat ID if returned
             if (msg.op === 'set' && msg.mask === 'chat.lastRequest' && msg.chat?.id) {
               currentUiSessionId = msg.chat.id;
             }
-
-            // Track assistant message ID to update session parent
             if (msg.op === 'set' && msg.mask === 'message' && msg.message) {
               if (msg.message.role === 'assistant' && msg.message.id) {
                 assistantMessageId = msg.message.id;
@@ -397,7 +566,6 @@ export async function chatCompletions(c: Context) {
               }
             }
 
-            // Extract and stream thinking block content
             if (msg.block?.think?.content) {
               const delta = msg.block.think.content;
               reasoningBuffer += delta;
@@ -406,18 +574,16 @@ export async function chatCompletions(c: Context) {
                 object: 'chat.completion.chunk',
                 created: Math.floor(Date.now() / 1000),
                 model: body.model,
-                choices: [makeChoice({ reasoning_content: delta })]
+                choices: [makeChoice({ reasoning_content: delta })],
               });
             }
 
-            // Extract and stream main answer content
             if (msg.block?.text?.content) {
               const delta = msg.block.text.content;
               const { text, toolCalls } = toolParser.feed(delta);
 
               if (text) {
                 textStreamBuffer += text;
-                // Emit everything beyond the buffer window
                 if (textStreamBuffer.length > BUFFER_WINDOW) {
                   const toEmit = textStreamBuffer.substring(0, textStreamBuffer.length - BUFFER_WINDOW);
                   textStreamBuffer = textStreamBuffer.substring(textStreamBuffer.length - BUFFER_WINDOW);
@@ -427,7 +593,7 @@ export async function chatCompletions(c: Context) {
                     object: 'chat.completion.chunk',
                     created: Math.floor(Date.now() / 1000),
                     model: body.model,
-                    choices: [makeChoice({ content: toEmit })]
+                    choices: [makeChoice({ content: toEmit })],
                   });
                 }
               }
@@ -438,17 +604,22 @@ export async function chatCompletions(c: Context) {
                   object: 'chat.completion.chunk',
                   created: Math.floor(Date.now() / 1000),
                   model: body.model,
-                  choices: [makeChoice({
-                    tool_calls: [{
-                      index: totalToolCallsEmitted + toolParser.getEmittedToolCallCount() - toolCalls.length + toolCalls.indexOf(tc),
-                      id: tc.id,
-                      type: 'function',
-                      function: {
-                        name: tc.name,
-                        arguments: JSON.stringify(tc.arguments)
-                      }
-                    }]
-                  })]
+                  choices: [
+                    makeChoice({
+                      tool_calls: [
+                        {
+                          index:
+                            totalToolCallsEmitted +
+                            toolParser.getEmittedToolCallCount() -
+                            toolCalls.length +
+                            toolCalls.indexOf(tc),
+                          id: tc.id,
+                          type: 'function',
+                          function: { name: tc.name, arguments: JSON.stringify(tc.arguments) },
+                        },
+                      ],
+                    }),
+                  ],
                 });
               }
             }
@@ -457,59 +628,57 @@ export async function chatCompletions(c: Context) {
 
         // Flush remaining tool call content
         const { text: remainingText, toolCalls: remainingToolCalls } = toolParser.flush();
-        if (remainingText) {
-          textStreamBuffer += remainingText;
-        }
+        if (remainingText) textStreamBuffer += remainingText;
         for (const tc of remainingToolCalls) {
           await writeEvent({
             id: completionId,
             object: 'chat.completion.chunk',
             created: Math.floor(Date.now() / 1000),
             model: body.model,
-            choices: [makeChoice({
-              tool_calls: [{
-                index: totalToolCallsEmitted + toolParser.getEmittedToolCallCount() - remainingToolCalls.length + remainingToolCalls.indexOf(tc),
-                id: tc.id,
-                type: 'function',
-                function: {
-                  name: tc.name,
-                  arguments: JSON.stringify(tc.arguments)
-                }
-              }]
-            })]
+            choices: [
+              makeChoice({
+                tool_calls: [
+                  {
+                    index:
+                      totalToolCallsEmitted +
+                      toolParser.getEmittedToolCallCount() -
+                      remainingToolCalls.length +
+                      remainingToolCalls.indexOf(tc),
+                    id: tc.id,
+                    type: 'function',
+                    function: { name: tc.name, arguments: JSON.stringify(tc.arguments) },
+                  },
+                ],
+              }),
+            ],
           });
         }
 
         lastToolParserEmittedCount = toolParser.getEmittedToolCallCount();
 
-        // Check if currentTurn has the pause message
         if (isPausedMessage(textStreamBuffer)) {
           currentTurnHasPause = true;
-          // Clean the pause message from the buffer
           textStreamBuffer = cleanPauseMessage(textStreamBuffer);
         }
 
         if (currentTurnHasPause) {
-          console.log(`[AutoContinue] Pause detected in streaming response. Auto-continuing turn ${autoContinueTurns + 1}...`);
-          
+          console.log(`[AutoContinue] Pause detected (streaming). Turn ${autoContinueTurns + 1}...`);
           totalToolCallsEmitted += lastToolParserEmittedCount;
-          
-          // Request "continue"
+
           let retries = 3;
           let nextStream: ReadableStream | null = null;
           while (retries > 0) {
             try {
-              const result = await createKimiStream('continue', isThinkingModel, body.model, undefined);
+              const result = await createKimiStream('continue', isThinkingModel, body.model, undefined, currentUiSessionId);
               nextStream = result.stream;
               currentUiSessionId = result.uiSessionId;
               break;
             } catch (err: any) {
               retries--;
               if (retries === 0) throw err;
-              await new Promise(r => setTimeout(r, 1000));
+              await new Promise((r) => setTimeout(r, 1000));
             }
           }
-
           if (nextStream) {
             currentStream = nextStream;
             autoContinueTurns++;
@@ -517,8 +686,7 @@ export async function chatCompletions(c: Context) {
           }
         }
 
-        // If we reach here, it means we don't have a pause (or continue failed).
-        // Emit any remaining buffered text and exit the loop.
+        // Emit remaining buffered text and exit
         if (textStreamBuffer) {
           textBuffer += textStreamBuffer;
           await writeEvent({
@@ -526,12 +694,22 @@ export async function chatCompletions(c: Context) {
             object: 'chat.completion.chunk',
             created: Math.floor(Date.now() / 1000),
             model: body.model,
-            choices: [makeChoice({ content: textStreamBuffer })]
+            choices: [makeChoice({ content: textStreamBuffer })],
           });
           textStreamBuffer = '';
         }
         totalToolCallsEmitted += lastToolParserEmittedCount;
         break;
+      }
+
+      // Update persistent session state with chat ID and message count
+      if (currentUiSessionId) {
+        setChatState(convKey, {
+          chatId: currentUiSessionId,
+          parentMessageId: assistantMessageId || null,
+          lastSeenMessageCount: messages.length,
+          lastSeenRoles: messages.map((m: any) => m.role),
+        });
       }
 
       const usage = {
@@ -542,20 +720,29 @@ export async function chatCompletions(c: Context) {
 
       const finalFinishReason = totalToolCallsEmitted > 0 ? 'tool_calls' : 'stop';
 
-      // Send final finish reason and usage
+      devLog('chat.response.complete', {
+        requestId,
+        stream: true,
+        contentChars: textBuffer.length,
+        reasoningChars: reasoningBuffer.length,
+        totalToolCallsEmitted,
+        finishReason: finalFinishReason,
+        chatId: currentUiSessionId || '[none]',
+      });
+
       await writeEvent({
         id: completionId,
         object: 'chat.completion.chunk',
         created: Math.floor(Date.now() / 1000),
         model: body.model,
         choices: [makeChoice({}, finalFinishReason)],
-        usage: usage
+        usage,
       });
       await streamWriter.write('data: [DONE]\n\n');
     });
-
   } catch (err: any) {
     console.error('Error in chatCompletions:', err);
+    devLog('chat.request.exception', { requestId, message: err?.message || String(err), stack: err?.stack || '' });
     return c.json({ error: { message: err.message } }, 500);
   }
 }
