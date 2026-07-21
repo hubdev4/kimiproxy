@@ -380,6 +380,18 @@ export async function chatCompletions(c: Context) {
     const isThinkingModel = body.model.includes('thinking');
     const isNewSession = !messages.some(m => m.role === 'assistant');
 
+    // Extrai reasoning_effort e context_length opcionais do request OpenAI.
+    // Chegam como campos top-level (padrão) ou via metadata para clientes que
+    // usam SDKs mais restritivos.
+    const reqReasoningEffort: string | null =
+      (typeof bodyAny.reasoning_effort === 'string' && bodyAny.reasoning_effort) ||
+      (typeof bodyAny.metadata?.reasoning_effort === 'string' && bodyAny.metadata.reasoning_effort) ||
+      null;
+    const reqContextLength: string | null =
+      (typeof bodyAny.context_length === 'string' && bodyAny.context_length) ||
+      (typeof bodyAny.metadata?.context_length === 'string' && bodyAny.metadata.context_length) ||
+      null;
+
     // Empty response retry logic
     let stream: ReadableStream;
     let uiSessionId = '';
@@ -387,7 +399,11 @@ export async function chatCompletions(c: Context) {
     while (retries > 0) {
       try {
         devLog('chat.upstream.attempt', { model: body.model, attempt: 4 - retries, retriesRemaining: retries - 1 });
-        const result = await createKimiStream(finalPrompt, isThinkingModel, body.model, isNewSession ? null : undefined);
+        const result = await createKimiStream(
+          finalPrompt, isThinkingModel, body.model,
+          isNewSession ? null : undefined,
+          reqReasoningEffort, reqContextLength
+        );
         stream = result.stream;
         uiSessionId = result.uiSessionId;
         devLog('chat.upstream.connected', { model: body.model, uiSessionId: uiSessionId ? '[present]' : '' });
@@ -436,7 +452,7 @@ export async function chatCompletions(c: Context) {
           let nextStream: ReadableStream | null = null;
           while (retries > 0) {
             try {
-              const result = await createKimiStream('continue', isThinkingModel, body.model, undefined);
+              const result = await createKimiStream('continue', isThinkingModel, body.model, undefined, reqReasoningEffort, reqContextLength);
               nextStream = result.stream;
               currentUiSessionId = result.uiSessionId;
               break;
@@ -676,7 +692,7 @@ export async function chatCompletions(c: Context) {
           let nextStream: ReadableStream | null = null;
           while (retries > 0) {
             try {
-              const result = await createKimiStream('continue', isThinkingModel, body.model, undefined);
+              const result = await createKimiStream('continue', isThinkingModel, body.model, undefined, reqReasoningEffort, reqContextLength);
               nextStream = result.stream;
               currentUiSessionId = result.uiSessionId;
               break;

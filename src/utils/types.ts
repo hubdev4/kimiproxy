@@ -53,6 +53,17 @@ export interface OpenAIRequest {
   tools?: FunctionToolDefinition[];
   /** Control whether the LLM must/can call tools */
   tool_choice?: ToolChoice;
+  /**
+   * Reasoning effort hint. Accepts OpenAI values ("low"/"medium"/"high"),
+   * Kimi enum ("REASONING_EFFORT_NONE/LOW/HIGH/MAX"), or displayNames
+   * ("Standard"/"High"/"Max"). Forwarded to kimi.com as reasoning_effort.
+   */
+  reasoning_effort?: string;
+  /**
+   * Context length hint. Accepts "L"/"XL", "standard"/"extra_long",
+   * or the Kimi enum "CONTEXT_LENGTH_L/XL". K3-class models only.
+   */
+  context_length?: string;
 }
 
 // --- Response Types ---

@@ -83,20 +83,87 @@ export function getActiveSessionId(): string | null {
   return null;
 }
 
-// Mapeia modelos recebidos do front para os cenários internos da Kimi
-export function getModelScenario(modelId: string) {
-  const cleanModel = modelId.replace('-no-thinking', '');
-  if (cleanModel === 'k2d6') {
-    return { scenario: 'SCENARIO_K2D5', thinking: false };
-  } else if (cleanModel === 'k2d6-thinking') {
-    return { scenario: 'SCENARIO_K2D5', thinking: true };
-  } else if (cleanModel === 'k2d6-agent') {
-    return { scenario: 'SCENARIO_OK_COMPUTER', kimiPlusId: 'ok-computer', agentMode: 'TYPE_NORMAL' };
-  } else if (cleanModel === 'k2d6-agent-ultra') {
-    return { scenario: 'SCENARIO_OK_COMPUTER', kimiPlusId: 'ok-computer', agentMode: 'TYPE_ULTRA' };
+// Catálogo de modelos refletindo o GetAvailableModels do kimi.com (jul/2026).
+// Cada entrada espelha { scenario, kimiPlusId?, agentMode?, defaultReasoningEffort,
+// reasoningEffortOptions, contextLengthOptions } para validação em runtime.
+interface ModelCatalogEntry {
+  scenario: string;
+  thinking?: boolean;                    // back-compat: toggle binário legacy
+  kimiPlusId?: string;
+  agentMode?: string;
+  defaultReasoningEffort: string;        // REASONING_EFFORT_*
+  reasoningEffortOptions: string[];      // REASONING_EFFORT_* permitidos
+  contextLengthOptions: string[];        // CONTEXT_LENGTH_* permitidos
+  displayName: string;
+  description: string;
+  legacy?: boolean;                      // alias mantido para back-compat
+}
+
+const MODEL_CATALOG: Record<string, ModelCatalogEntry> = {
+  // --- Lineup atual (jul/2026) ---
+  k2d6: {
+    scenario: 'SCENARIO_K2D5',
+    defaultReasoningEffort: 'REASONING_EFFORT_NONE',
+    reasoningEffortOptions: ['REASONING_EFFORT_NONE', 'REASONING_EFFORT_LOW'],
+    contextLengthOptions: ['CONTEXT_LENGTH_L'],
+    displayName: 'K2.6',
+    description: 'Fast chat, quick replies',
+  },
+  k3: {
+    scenario: 'SCENARIO_OK_COMPUTER',
+    kimiPlusId: 'ok-computer',
+    agentMode: 'TYPE_NORMAL',
+    defaultReasoningEffort: 'REASONING_EFFORT_HIGH',
+    reasoningEffortOptions: ['REASONING_EFFORT_LOW', 'REASONING_EFFORT_HIGH', 'REASONING_EFFORT_MAX'],
+    contextLengthOptions: ['CONTEXT_LENGTH_L', 'CONTEXT_LENGTH_XL'],
+    displayName: 'K3',
+    description: 'Chat & Agent, flagship all-rounder',
+  },
+  'k3-agent-ultra': {
+    scenario: 'SCENARIO_OK_COMPUTER',
+    kimiPlusId: 'ok-computer',
+    agentMode: 'TYPE_ULTRA',
+    defaultReasoningEffort: 'REASONING_EFFORT_HIGH',
+    reasoningEffortOptions: ['REASONING_EFFORT_LOW', 'REASONING_EFFORT_HIGH', 'REASONING_EFFORT_MAX'],
+    contextLengthOptions: ['CONTEXT_LENGTH_L', 'CONTEXT_LENGTH_XL'],
+    displayName: 'K3 Swarm',
+    description: 'Massive search, batch processing, and more in one go',
+  },
+
+  // --- Alias legacy util (back-compat com clientes que ainda usam k2d6-thinking) ---
+  'k2d6-thinking': {
+    scenario: 'SCENARIO_K2D5',
+    thinking: true,
+    defaultReasoningEffort: 'REASONING_EFFORT_LOW',
+    reasoningEffortOptions: ['REASONING_EFFORT_NONE', 'REASONING_EFFORT_LOW'],
+    contextLengthOptions: ['CONTEXT_LENGTH_L'],
+    displayName: 'K2.6 (thinking)',
+    description: 'Legacy alias for K2.6 with reasoning enabled',
+    legacy: true,
+  },
+};
+
+// Aliases removidos do catálogo (redudantes: k2d6-agent == k3,
+// k2d6-agent-ultra == k3-agent-ultra). Mapeados silenciosamente aqui
+// para nao quebrar clientes antigos, mas sem poluir /v1/models.
+const SILENT_ALIASES: Record<string, string> = {
+  'k2d6-agent': 'k3',
+  'k2d6-agent-ultra': 'k3-agent-ultra',
+};
+
+// Mapeia modelos recebidos do front para os cenários internos da Kimi.
+// Resolve aliases (-no-thinking sufixo, k2d6-agent legacy) e retorna a entrada
+// do catálogo. IDs desconhecidos caem no default K2.6.
+export function getModelScenario(modelId: string): ModelCatalogEntry {
+  let cleanModel = modelId.replace('-no-thinking', '');
+  // Resolve aliases silenciosos (não listados no catálogo)
+  if (SILENT_ALIASES[cleanModel]) {
+    cleanModel = SILENT_ALIASES[cleanModel];
   }
-  // Default fallback
-  return { scenario: 'SCENARIO_K2D5', thinking: modelId.includes('thinking') };
+  const entry = MODEL_CATALOG[cleanModel];
+  if (entry) return entry;
+  // Default fallback: K2.6 sem thinking.
+  return { ...MODEL_CATALOG['k2d6'], thinking: modelId.includes('thinking') };
 }
 
 // Cria a moldura (envelope de 5 bytes) do Connect Protocol
@@ -118,18 +185,66 @@ export function encodeConnectRequest(payload: any): Uint8Array {
 }
 
 export async function fetchKimiModels(): Promise<any[]> {
-  // Return only the two allowed models
-  return [
-    { id: 'k2d6', object: 'model', created: Math.floor(Date.now() / 1000), owned_by: 'kimi' },
-    { id: 'k2d6-thinking', object: 'model', created: Math.floor(Date.now() / 1000), owned_by: 'kimi' }
-  ];
+  // Anuncia a lineup atual do kimi.com (jul/2026) mais os aliases legacy.
+  // Legacy models ficam visíveis para back-compat mas marcados no description.
+  const now = Math.floor(Date.now() / 1000);
+  return Object.entries(MODEL_CATALOG).map(([id, entry]) => ({
+    id,
+    object: 'model',
+    created: now,
+    owned_by: 'kimi',
+    // Metadados extras (não-padrão OpenAI) para clientes que quiserem usar
+    reasoning_effort_options: entry.reasoningEffortOptions,
+    default_reasoning_effort: entry.defaultReasoningEffort,
+    context_length_options: entry.contextLengthOptions,
+    display_name: entry.displayName,
+    description: entry.description,
+    legacy: entry.legacy ?? false,
+  }));
+}
+
+// Normaliza strings de reasoning effort para o enum REASONING_EFFORT_* do kimi.com.
+// Aceita: o enum bruto, o OpenAI reasoning_effort ("low"/"medium"/"high"),
+// e os displayNames ("Standard"/"High"/"Max").
+export function normalizeReasoningEffort(input: string): string {
+  const s = input.trim().toUpperCase();
+  if (s.startsWith('REASONING_EFFORT_')) return s;
+  // Mapeamento OpenAI -> Kimi
+  // (OpenAI não tem "MAX"; Kimi não tem "MEDIUM" — medium mapeia para HIGH)
+  const OAI_MAP: Record<string, string> = {
+    NONE: 'REASONING_EFFORT_NONE',
+    LOW: 'REASONING_EFFORT_LOW',
+    MEDIUM: 'REASONING_EFFORT_HIGH',
+    HIGH: 'REASONING_EFFORT_HIGH',
+    MAX: 'REASONING_EFFORT_MAX',
+  };
+  return OAI_MAP[s] || `REASONING_EFFORT_${s}`;
+}
+
+// Normaliza strings de context length para o enum CONTEXT_LENGTH_* do kimi.com.
+// Aceita: o enum bruto, "L"/"XL", "standard"/"extra_long", "1m"/"long".
+export function normalizeContextLength(input: string): string {
+  const s = input.trim().toUpperCase();
+  if (s.startsWith('CONTEXT_LENGTH_')) return s;
+  const MAP: Record<string, string> = {
+    L: 'CONTEXT_LENGTH_L',
+    XL: 'CONTEXT_LENGTH_XL',
+    STANDARD: 'CONTEXT_LENGTH_L',
+    EXTRA_LONG: 'CONTEXT_LENGTH_XL',
+    EXTRALONG: 'CONTEXT_LENGTH_XL',
+    LONG: 'CONTEXT_LENGTH_XL',
+    '1M': 'CONTEXT_LENGTH_XL',
+  };
+  return MAP[s] || `CONTEXT_LENGTH_${s}`;
 }
 
 export async function createKimiStream(
   prompt: string,
   enableThinking: boolean,
   modelId: string,
-  forcedParentId?: string | null
+  forcedParentId?: string | null,
+  reasoningEffort?: string | null,
+  contextLength?: string | null
 ): Promise<{ stream: ReadableStream, headers: Record<string, string>, uiSessionId: string }> {
   const requestId = uuidv4();
 
@@ -164,7 +279,40 @@ export async function createKimiStream(
     }
 
     const modelConfig = getModelScenario(modelId);
-    
+
+    // --- Resolução de reasoningEffort ---
+    // Prioridade:
+    //   1. reasoningEffort explícito do cliente (normalizado REASONING_EFFORT_*)
+    //   2. para modelos legacy com toggle thinking=true, mapear para LOW
+    //   3. default do catálogo do modelo
+    let resolvedReasoningEffort: string;
+    if (reasoningEffort) {
+      const normalized = normalizeReasoningEffort(reasoningEffort);
+      resolvedReasoningEffort = modelConfig.reasoningEffortOptions.includes(normalized)
+        ? normalized
+        : modelConfig.defaultReasoningEffort;
+    } else if (enableThinking || modelConfig.thinking) {
+      // back-compat: toggle thinking binário legacy -> REASONING_EFFORT_LOW
+      // (o nível mais baixo acima de NONE disponível no modelo)
+      resolvedReasoningEffort = modelConfig.reasoningEffortOptions.includes('REASONING_EFFORT_LOW')
+        ? 'REASONING_EFFORT_LOW'
+        : modelConfig.defaultReasoningEffort;
+    } else {
+      resolvedReasoningEffort = modelConfig.defaultReasoningEffort;
+    }
+
+    // --- Resolução de contextLength ---
+    let resolvedContextLength: string | null = null;
+    if (contextLength) {
+      const normalized = normalizeContextLength(contextLength);
+      resolvedContextLength = modelConfig.contextLengthOptions.includes(normalized)
+        ? normalized
+        : null;
+    }
+
+    // Payload base. options.reasoning_effort é o campo canônico do kimi.com (jul/2026).
+    // Mantemos options.thinking para back-compat com versões antigas do front Kimi.
+    const isReasoningActive = resolvedReasoningEffort !== 'REASONING_EFFORT_NONE';
     const payload: any = {
       scenario: modelConfig.scenario,
       message: {
@@ -181,9 +329,14 @@ export async function createKimiStream(
         scenario: modelConfig.scenario
       },
       options: {
-        thinking: enableThinking || modelConfig.thinking || false
+        thinking: isReasoningActive,
+        reasoning_effort: resolvedReasoningEffort,
       }
     };
+
+    if (resolvedContextLength) {
+      payload.options.context_length = resolvedContextLength;
+    }
 
     if (activeChatId) {
       payload.chat_id = activeChatId;
@@ -204,6 +357,8 @@ export async function createKimiStream(
       sessionKey,
       model: modelId,
       enableThinking,
+      reasoningEffort: resolvedReasoningEffort,
+      contextLength: resolvedContextLength,
       chatSessionId: activeChatId ? '[present]' : '[new]',
       parentId: actualParentId ? '[present]' : null,
       promptChars: prompt.length,
