@@ -1,7 +1,7 @@
 /*
  * File: parser.ts
  * Project: kimiproxy
- * Streaming parser for <tool_call> tags
+ * Streaming parser for [TOOL_CALL]> tags
  */
 
 import { v4 as uuidv4 } from 'uuid';
@@ -18,8 +18,8 @@ export interface ParserResult {
 export class StreamingToolParser {
   private buffer = '';
   private insideTool = false;
-  private TOOL_START = '<tool_call>';
-  private TOOL_END = '</tool_call>';
+  private TOOL_START = '[TOOL_CALL]';
+  private TOOL_END = '[/TOOL_CALL]';
   private emittedToolCallCount = 0;
 
   /**

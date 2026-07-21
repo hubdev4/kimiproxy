@@ -15,7 +15,7 @@ import { bearerAuth } from 'hono/bearer-auth';
 import { chatCompletions } from './routes/chat.ts';
 import { fetchKimiModels } from './services/kimi.ts';
 import * as dotenv from 'dotenv';
-import { initPlaywright, BrowserType } from './services/playwright.ts';
+import { initPlaywright, BrowserType, isBrowserAlive, recoverPlaywright } from './services/playwright.ts';
 import { networkInterfaces } from 'os';
 
 dotenv.config();
@@ -46,8 +46,25 @@ app.use('/v1/*', async (c, next) => {
   return bearerAuth({ token: apiKey })(c, next);
 });
 
-// Basic health check
-app.get('/health', (c) => c.json({ status: 'ok' }));
+// Health check: verifies browser is alive, not just the HTTP server
+app.get('/health', async (c) => {
+  const alive = await isBrowserAlive();
+  if (alive) {
+    return c.json({ status: 'ok', browser: 'alive' });
+  }
+  // Browser is dead — try to recover
+  console.log('[Health] Browser dead, triggering recovery...');
+  try {
+    await recoverPlaywright(new Error('Health check detected dead browser'));
+    const recovered = await isBrowserAlive();
+    if (recovered) {
+      return c.json({ status: 'ok', browser: 'recovered' });
+    }
+    return c.json({ status: 'degraded', browser: 'recovery_failed' }, 503);
+  } catch (err: any) {
+    return c.json({ status: 'down', browser: 'dead', error: err?.message }, 503);
+  }
+});
 
 // OpenAI compatible routes
 app.post('/v1/chat/completions', chatCompletions);
@@ -67,7 +84,7 @@ app.get('/v1/models', async (c) => {
 // Initialize playwright when server starts
 import { fileURLToPath } from 'url';
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) {
+if (process.argv[1] === fileURLToPath(import.meta.url) || process.env.KIMIPROXY_BOOTSTRAP === 'true') {
   // Parse browser type from args or env
   let browserType: BrowserType = 'chromium';
   const browserArg = process.argv.find(arg => arg.startsWith('--browser='));

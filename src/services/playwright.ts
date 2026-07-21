@@ -23,28 +23,60 @@ const HEADERS_TTL = 10 * 60 * 1000; // 10 minutes
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 
 class Mutex {
-  private queue: (() => void)[] = [];
+  private queue: Array<{
+    resolve: (releaseFn: () => void) => void;
+    reject: (err: Error) => void;
+    timer?: ReturnType<typeof setTimeout>;
+    label: string;
+    settled: boolean;
+  }> = [];
   private locked = false;
+  private _lockOwner: string | null = null;
 
-  async acquire(): Promise<() => void> {
+  async acquire(timeoutMs = 0, label = ''): Promise<() => void> {
     if (!this.locked) {
       this.locked = true;
+      this._lockOwner = label || 'unknown';
       return () => this.release();
     }
-    return new Promise<() => void>(resolve => {
-      this.queue.push(() => {
-        resolve(() => this.release());
-      });
+
+    return new Promise<() => void>((resolve, reject) => {
+      const entry = {
+        resolve: (releaseFn: () => void) => resolve(releaseFn),
+        reject,
+        label: label || 'unknown',
+        settled: false,
+        timer: undefined as ReturnType<typeof setTimeout> | undefined,
+      };
+
+      if (timeoutMs > 0) {
+        entry.timer = setTimeout(() => {
+          if (entry.settled) return;
+          entry.settled = true;
+          const idx = this.queue.indexOf(entry);
+          if (idx !== -1) this.queue.splice(idx, 1);
+          reject(new Error(
+            `uiMutex timeout after ${timeoutMs}ms — lock held by '${this._lockOwner}'. Waiting: ${label}`
+          ));
+        }, timeoutMs);
+      }
+
+      this.queue.push(entry);
     });
   }
 
   private release(): void {
-    const next = this.queue.shift();
-    if (next) {
-      next();
-    } else {
-      this.locked = false;
+    this._lockOwner = null;
+    while (this.queue.length > 0) {
+      const entry = this.queue.shift()!;
+      if (entry.timer) clearTimeout(entry.timer);
+      if (entry.settled) continue; // already timed out, skip
+      entry.settled = true;
+      this._lockOwner = entry.label;
+      entry.resolve(() => this.release());
+      return;
     }
+    this.locked = false;
   }
 }
 
@@ -71,6 +103,16 @@ export async function getBasicHeaders(): Promise<{ cookie: string, userAgent: st
 
 export async function initPlaywright(headless = true, browserType: BrowserType = 'chromium') {
   if (process.env.TEST_MOCK_PLAYWRIGHT) return;
+  if (context) {
+    // If context exists but browser is dead (recovery scenario), clean up first
+    try {
+      await (context as any).pages();
+    } catch (_) {
+      console.log('[Playwright] Existing context is stale, cleaning up...');
+      context = null;
+      activePage = null;
+    }
+  }
   if (context) {
     return;
   }
@@ -133,21 +175,101 @@ export async function initPlaywright(headless = true, browserType: BrowserType =
 export async function closePlaywright() {
   if (process.env.TEST_MOCK_PLAYWRIGHT) return;
   if (context) {
-    await context.close();
+    try { await context.close(); } catch (_) {}
     context = null;
     activePage = null;
   }
 }
 
+// Auto-recovery: detect crashed browser and restart it
+let recoveryInProgress = false;
+
+export async function isBrowserAlive(): Promise<boolean> {
+  if (process.env.TEST_MOCK_PLAYWRIGHT) return true;
+  if (!context || !activePage) return false;
+  try {
+    // A simple alive check — any error means the browser crashed
+    await activePage.evaluate(() => true);
+    return true;
+  } catch (_err: any) {
+    return false;
+  }
+}
+
+export async function recoverPlaywright(err: any): Promise<void> {
+  const errMsg = String(err?.message || err || '');
+  console.error(`[Playwright] Browser error detected: ${errMsg.slice(0, 200)}`);
+  console.log('[Playwright] Starting auto-recovery...');
+
+  // Prevent concurrent recoveries
+  if (recoveryInProgress) {
+    console.log('[Playwright] Recovery already in progress, waiting...');
+    while (recoveryInProgress) await sleep(500);
+    return;
+  }
+  recoveryInProgress = true;
+
+  try {
+    // Nuke the old context
+    await closePlaywright();
+    // Clear cached headers (cookies/session are stale after restart)
+    cachedKimiHeaders = null;
+    lastHeadersTime = 0;
+    currentHeaders = {};
+    // Re-launch
+    await initPlaywright(true);
+    console.log('[Playwright] Auto-recovery completed successfully.');
+  } catch (recoveryErr: any) {
+    console.error('[Playwright] Auto-recovery FAILED:', recoveryErr?.message);
+    // Leave state clean so next attempt can try again
+    context = null;
+    activePage = null;
+  } finally {
+    recoveryInProgress = false;
+  }
+}
+
+function isBrowserCrashError(err: any): boolean {
+  const msg = String(err?.message || err || '').toLowerCase();
+  return msg.includes('target page, context or browser has been closed') ||
+         msg.includes('browser has been closed') ||
+         msg.includes('context has been closed') ||
+         msg.includes('page has been closed') ||
+         msg.includes('disconnected') ||
+         msg.includes('connection closed');
+}
+
 /**
- * Ensures the session is valid and extracts Kimi headers and session ID.
+ * Updates the cached session's chatSessionId after a successful upstream response.
+ * This is needed because getKimiHeaders may return an empty chatSessionId for new chats,
+ * but the Kimi stream response contains the real chat ID.
  */
+export function updateCachedChatSessionId(chatId: string, parentMessageId: string | null): void {
+  if (cachedKimiHeaders && chatId) {
+    cachedKimiHeaders.chatSessionId = chatId;
+    if (parentMessageId !== null) {
+      cachedKimiHeaders.parentMessageId = parentMessageId;
+    }
+  }
+}
+
 export async function getKimiHeaders(forceNew = false): Promise<{ headers: Record<string, string>, chatSessionId: string, parentMessageId: string | null }> {
-  // Use a lock to ensure only one request uses the UI at a time
-  const release = await uiMutex.acquire();
+  // Use a lock with timeout to ensure only one request uses the UI at a time.
+  // If a previous request crashed Chromium without releasing, we fail fast instead of hanging forever.
+  const UI_LOCK_TIMEOUT_MS = parseInt(process.env.KIMIPROXY_UI_LOCK_TIMEOUT_MS || '60000', 10); // 1 min default
+  const release = await uiMutex.acquire(UI_LOCK_TIMEOUT_MS, `getKimiHeaders(forceNew=${forceNew})`);
 
   try {
     return await _getKimiHeadersInternal(forceNew);
+  } catch (err: any) {
+    // Auto-recovery: if Chromium crashed, restart it and retry once
+    if (isBrowserCrashError(err)) {
+      console.log('[Playwright] Browser crash detected in getKimiHeaders, attempting recovery...');
+      await recoverPlaywright(err);
+      // Retry once after recovery
+      return await _getKimiHeadersInternal(forceNew);
+    }
+    throw err;
   } finally {
     release();
   }

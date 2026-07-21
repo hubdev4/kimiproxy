@@ -8,4 +8,5 @@ kimi_profile/
 coverage/
 .cache/
 .kilo
+logs/
 

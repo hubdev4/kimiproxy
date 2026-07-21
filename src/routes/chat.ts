@@ -8,9 +8,14 @@
 import { Context } from 'hono';
 import { stream as honoStream } from 'hono/streaming';
 import { v4 as uuidv4 } from 'uuid';
-import { createKimiStream, updateSessionParent } from '../services/kimi.ts';
+import { createKimiStream, updateSessionParent, getActiveSessionId } from '../services/kimi.ts';
+import { updateCachedChatSessionId } from '../services/playwright.ts';
 import { OpenAIRequest } from '../utils/types.ts';
 import { StreamingToolParser } from '../tools/parser.ts';
+import { devLog, hashText, snippet } from '../utils/logger.ts';
+
+const STREAM_IDLE_TIMEOUT_MS = parseInt(process.env.KIMIPROXY_STREAM_IDLE_TIMEOUT_MS || '180000', 10);
+const MAX_TOOL_CALLS_PER_RESPONSE = parseInt(process.env.KIMIPROXY_MAX_TOOL_CALLS_PER_RESPONSE || '8', 10);
 
 // Parser dedicated for Kimi's Connect/gRPC-Web stream format
 class ConnectStreamParser {
@@ -90,10 +95,34 @@ interface StreamConsumptionResult {
   uiSessionId: string;
 }
 
+async function readWithTimeout(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  timeoutMs = STREAM_IDLE_TIMEOUT_MS,
+  context: Record<string, unknown> = {}
+): Promise<ReadableStreamReadResult<Uint8Array>> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<ReadableStreamReadResult<Uint8Array>>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`Stream idle timeout (${timeoutMs}ms)`)), timeoutMs);
+  });
+  try {
+    return await Promise.race([reader.read(), timeout]);
+  } catch (err: any) {
+    if (String(err?.message || err).includes('Stream idle timeout')) {
+      devLog('chat.stream_idle_timeout', { timeoutMs, ...context });
+      try { await reader.cancel(err); } catch {}
+      try { reader.releaseLock(); } catch {}
+    }
+    throw err;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 async function consumeKimiStream(
   stream: ReadableStream,
   toolParser: StreamingToolParser,
-  initialUiSessionId: string
+  initialUiSessionId: string,
+  logContext: Record<string, unknown> = {}
 ): Promise<StreamConsumptionResult> {
   const reader = stream.getReader();
   const parser = new ConnectStreamParser();
@@ -104,19 +133,24 @@ async function consumeKimiStream(
   let uiSessionId = initialUiSessionId;
 
   while (true) {
-    const { done, value } = await reader.read();
+    const { done, value } = await readWithTimeout(reader, STREAM_IDLE_TIMEOUT_MS, {
+      path: 'non_streaming',
+      ...logContext,
+    });
     if (done) break;
 
     const chunks = parser.feed(value);
     for (const msg of chunks) {
       if (msg.op === 'set' && msg.mask === 'chat.lastRequest' && msg.chat?.id) {
         uiSessionId = msg.chat.id;
+        updateCachedChatSessionId(uiSessionId, null);
       }
 
       if (msg.op === 'set' && msg.mask === 'message' && msg.message) {
         if (msg.message.role === 'assistant' && msg.message.id) {
           assistantMessageId = msg.message.id;
           updateSessionParent(uiSessionId, assistantMessageId);
+          updateCachedChatSessionId(uiSessionId, assistantMessageId);
         }
       }
 
@@ -129,6 +163,10 @@ async function consumeKimiStream(
         const { text, toolCalls } = toolParser.feed(textChunk);
         if (text) textBuffer += text;
         for (const tc of toolCalls) {
+          if (toolCallsOut.length >= MAX_TOOL_CALLS_PER_RESPONSE) {
+            devLog('chat.tool_call.dropped_non_streaming', { name: tc.name, reason: 'max_tool_calls_per_response', max: MAX_TOOL_CALLS_PER_RESPONSE, ...logContext });
+            continue;
+          }
           toolCallsOut.push({
             id: tc.id,
             type: 'function',
@@ -147,6 +185,10 @@ async function consumeKimiStream(
     textBuffer += remainingText;
   }
   for (const tc of remainingToolCalls) {
+    if (toolCallsOut.length >= MAX_TOOL_CALLS_PER_RESPONSE) {
+      devLog('chat.tool_call.dropped_non_streaming', { name: tc.name, reason: 'max_tool_calls_per_response', max: MAX_TOOL_CALLS_PER_RESPONSE, ...logContext });
+      continue;
+    }
     toolCallsOut.push({
       id: tc.id,
       type: 'function',
@@ -175,65 +217,165 @@ export async function chatCompletions(c: Context) {
     let prompt = '';
     const messages = body.messages || [];
     let systemPrompt = '';
-    
-    for (let i = 0; i < messages.length; i++) {
-      const msg = messages[i];
-      let contentStr = '';
-      if (Array.isArray(msg.content)) {
-        contentStr = msg.content.map((c: any) => c.text || JSON.stringify(c)).join('\n');
-      } else if (typeof msg.content === 'object' && msg.content !== null) {
-        contentStr = JSON.stringify(msg.content);
-      } else {
-        contentStr = msg.content || '';
-      }
 
-      if (msg.role === 'system') {
-        systemPrompt += contentStr + '\n\n';
-      } else if (msg.role === 'user') {
-        prompt += `User: ${contentStr}\n\n`;
-      } else if (msg.role === 'assistant') {
-        let assistantContent = contentStr;
-        if ((msg as any).reasoning_content) {
-          assistantContent = `<think>\n${(msg as any).reasoning_content}\n</think>\n${assistantContent}`;
+    // --- Diff-prompt optimization ---
+    // If we have an active Kimi session (server-side history), we can send only
+    // the latest user/tool message instead of the full conversation.
+    // Kimi already has the previous messages, system prompt, and tool definitions
+    // stored in the persistent chat session.
+    const bodyAny = body as any;
+    const activeSession = getActiveSessionId();
+    const hasToolHistory = messages.some((m: any) =>
+      m.role === 'tool' || m.role === 'function' ||
+      (m.role === 'assistant' && m.tool_calls && m.tool_calls.length > 0)
+    );
+    const canUseDiffPrompt = activeSession && hasToolHistory && messages.length > 2;
+
+    // Extract only the last user/tool content for diff mode
+    let lastUserContent = '';
+    let lastToolName = '';
+    if (canUseDiffPrompt) {
+      // Walk backwards to find the last meaningful user/tool input
+      for (let i = messages.length - 1; i >= 0; i--) {
+        const msg = messages[i];
+        let contentStr = '';
+        if (msg.content === null || msg.content === undefined) {
+          contentStr = '';
+        } else if (Array.isArray(msg.content)) {
+          contentStr = msg.content.map((c: any) => c.text || JSON.stringify(c)).join('\n');
+        } else if (typeof msg.content === 'object') {
+          contentStr = JSON.stringify(msg.content);
+        } else {
+          contentStr = String(msg.content);
         }
-        if (msg.tool_calls && Array.isArray(msg.tool_calls)) {
-           for (const tc of msg.tool_calls) {
-              let args = tc.function?.arguments || '{}';
-              if (typeof args !== 'string') args = JSON.stringify(args);
-              assistantContent += `\n<tool_call>{"name": "${tc.function?.name}", "arguments": ${args}}</tool_call>`;
-           }
+
+        if (msg.role === 'tool' || msg.role === 'function') {
+          lastToolName = msg.name || 'tool';
+          lastUserContent = `User: Here are the results from the ${lastToolName} tool you called:\n${contentStr}\n\nNow answer the user's original question using these results.\n\n`;
+          break;
+        } else if (msg.role === 'user') {
+          lastUserContent = `User: ${contentStr}\n\n`;
+          break;
         }
-        prompt += `Assistant: ${assistantContent.trim()}\n\n`;
-      } else if (msg.role === 'tool' || msg.role === 'function') {
-        prompt += `Tool Response (${msg.name || 'tool'}): ${contentStr}\n\n`;
       }
     }
 
-    // Inject tools instructions
-    const bodyAny = body as any;
-    if (bodyAny.tools && Array.isArray(bodyAny.tools) && bodyAny.tools.length > 0) {
-      // Better formatting for tools
-      const formattedTools = bodyAny.tools.map((t: any) => {
-        if (t.type === 'function') {
-          return {
-            name: t.function.name,
-            description: t.function.description || '',
-            parameters: t.function.parameters
-          };
-        }
-        return t;
+    if (canUseDiffPrompt && lastUserContent) {
+      // DIFF MODE: Send only tool names + the latest message.
+      // Kimi already has the full system prompt, tool definitions, and conversation
+      // history from the first message in this persistent session.
+      const toolNames = (bodyAny.tools || []).map((t: any) => {
+        const fn = t.function || t;
+        return fn.name;
       });
-      const toolsJson = JSON.stringify(formattedTools, null, 2);
-      
-      systemPrompt += `\n\n# TOOLS AVAILABLE\nYou have access to the following tools:\n${toolsJson}\n\n# TOOL CALLING FORMAT (MANDATORY)\nTo use a tool, you MUST output a JSON object wrapped EXACTLY in these tags:\n<tool_call>\n{"name": "tool_name", "arguments": {"param_name": "value"}}\n</tool_call>\n\nEXAMPLE OF MULTIPLE TOOL CALLS:\n<tool_call>\n{"name": "read_file", "arguments": {"path": "file1.txt"}}\n</tool_call>\n<tool_call>\n{"name": "read_file", "arguments": {"path": "file2.txt"}}\n</tool_call>\n\nCRITICAL RULES:\n1. ONLY use the tags above for tool calling. NEVER output raw JSON without tags.\n2. You can call multiple tools by outputting multiple <tool_call> blocks consecutively.\n3. Do NOT output any other text (explanations, chat, etc.) after your <tool_call> blocks. Wait for the user to provide the tool response.\n4. The JSON inside the tags MUST be valid and include ALL required braces and the "arguments" field.\n5. If you need to use a tool, do it IMMEDIATELY without preamble.\n\n`;
-      
-      if (bodyAny.tool_choice && typeof bodyAny.tool_choice === 'object' && bodyAny.tool_choice.function) {
-        const forcedTool = bodyAny.tool_choice.function.name;
-        systemPrompt += `CRITICAL: You MUST call the tool "${forcedTool}" in this response.\n\n`;
+
+      systemPrompt = `CONTINUE this conversation. You have these tools: ${toolNames.join(', ')}. ` +
+        `Call them using [TOOL_CALL]{"name":"...","arguments":{...}}[/TOOL_CALL] when needed. ` +
+        `Use the tool definitions from earlier in this conversation.\n\n`;
+
+      const hasTerminalTool = toolNames.includes('terminal');
+      const looksLikeLocalAction = /\b(run|execute|executar|rode|rodar|script|helper|auxiliar|upload|envie|enviar|send|download|baixar|odysee|terminal|shell|command|comando)\b/i.test(lastUserContent);
+      if (hasTerminalTool && looksLikeLocalAction) {
+        systemPrompt += 'The user request requires using the terminal tool. Use terminal now. Do not answer in text before calling terminal. A helper script name in quotes means discover/run it with terminal.\n\n';
       }
+      prompt = lastUserContent;
+
+      devLog('chat.diff_prompt', {
+        mode: 'diff',
+        activeSession: activeSession ? '[present]' : '[none]',
+        promptChars: (systemPrompt + prompt).length,
+        lastToolName: lastToolName || '[none]',
+      });
+    } else {
+      // FULL MODE: First message in session — send everything.
+      for (let i = 0; i < messages.length; i++) {
+        const msg = messages[i];
+
+        // --- content extraction (handle null gracefully) ---
+        let contentStr = '';
+        if (msg.content === null || msg.content === undefined) {
+          contentStr = '';  // tool_calls-only messages have null content
+        } else if (Array.isArray(msg.content)) {
+          contentStr = msg.content.map((c: any) => c.text || JSON.stringify(c)).join('\n');
+        } else if (typeof msg.content === 'object') {
+          contentStr = JSON.stringify(msg.content);
+        } else {
+          contentStr = String(msg.content);
+        }
+
+        if (msg.role === 'system') {
+          systemPrompt += contentStr + '\n\n';
+        } else if (msg.role === 'user') {
+          prompt += `User: ${contentStr}\n\n`;
+        } else if (msg.role === 'assistant') {
+          // Build assistant content: text (if any) + tool calls
+          let assistantContent = contentStr;
+          if ((msg as any).reasoning_content) {
+            assistantContent = `<think mode="reasoning">\n${(msg as any).reasoning_content}\n</think mode="reasoning">\n${assistantContent}`;
+          }
+          if (msg.tool_calls && Array.isArray(msg.tool_calls)) {
+             for (const tc of msg.tool_calls) {
+                let args = tc.function?.arguments || '{}';
+                if (typeof args !== 'string') args = JSON.stringify(args);
+                assistantContent += `\n[TOOL_CALL]\n{"name": "${tc.function?.name}", "arguments": ${args}}\n[/TOOL_CALL]`;
+             }
+          }
+          prompt += `Assistant: ${assistantContent.trim()}\n\n`;
+        } else if (msg.role === 'tool' || msg.role === 'function') {
+          // CRITICAL: Add a clear "User:" role marker so Kimi knows
+          // this is the user providing tool results, not a continuation
+          // of the assistant's tool call. Without this, Kimi interprets
+          // tool results as part of the assistant turn and re-invokes tools.
+          prompt += `User: Here are the results from the ${msg.name || 'tool'} tool you called:\n${contentStr}\n\nNow answer the user's original question using these results.\n\n`;
+        }
+      }
+
+      // Inject tools instructions (FULL mode: complete tool definitions)
+      // IMPORTANT: Prepend tools BEFORE system prompt so model sees tools FIRST
+      let toolsBlock = '';
+      if (bodyAny.tools && Array.isArray(bodyAny.tools) && bodyAny.tools.length > 0) {
+        const formattedTools = bodyAny.tools.map((t: any) => {
+          if (t.type === 'function') {
+            return {
+              name: t.function.name,
+              description: t.function.description || '',
+              parameters: t.function.parameters
+            };
+          }
+          return t;
+        });
+        const toolsJson = JSON.stringify(formattedTools);
+        
+        toolsBlock = `# TOOLS AVAILABLE\nYou have access to the following tools:\n${toolsJson}\n\n# TOOL CALLING FORMAT (MANDATORY)\nTo use a tool, you MUST output a JSON object wrapped EXACTLY in these tags:\n[TOOL_CALL]\n{"name": "tool_name", "arguments": {"param_name": "value"}}\n[/TOOL_CALL]\n\nEXAMPLE OF MULTIPLE TOOL CALLS:\n[TOOL_CALL]\n{"name": "read_file", "arguments": {"path": "file1.txt"}}\n[/TOOL_CALL]\n[TOOL_CALL]\n{"name": "read_file", "arguments": {"path": "file2.txt"}}\n[/TOOL_CALL]\n\nCRITICAL RULES:\n1. ONLY use the tags above for tool calling. NEVER output raw JSON without tags.\n2. You can call multiple tools by outputting multiple [TOOL_CALL] blocks consecutively.\n3. Do NOT output any other text after your [TOOL_CALL] blocks. Wait for the user to provide the tool response.\n4. The JSON inside the tags MUST be valid and include ALL required braces and the "arguments" field.\n5. If you need to use a tool, do it IMMEDIATELY without preamble.\n6. When the user provides tool results back, formulate a direct answer using them. Do NOT call the same tool again.\n7. NEVER say you cannot access the internet, cannot browse, or are offline. You have browser tools - USE THEM.\n8. When asked about a URL or website, USE browser_navigate to visit it FIRST.\n9. NEVER claim that you checked, verified, found, did not find, uploaded, downloaded, ran, executed, inspected, or accessed anything unless that information came from an actual tool result in this conversation.\n10. If the user asks you to do a local/system action (run a script, use an existing helper, upload/send/download a file or video, inspect the environment, check paths, list files, execute commands), and a terminal/shell/command tool is available, you MUST call that tool first instead of describing, guessing, or asking where things are.\n11. For unclear helper-script names, use terminal to discover them (for example: search/list relevant scripts) rather than inventing environment facts.\n\n`;
+        
+        if (bodyAny.tool_choice && typeof bodyAny.tool_choice === 'object' && bodyAny.tool_choice.function) {
+          const forcedTool = bodyAny.tool_choice.function.name;
+          toolsBlock += `CRITICAL: You MUST call the tool "${forcedTool}" in this response.\n\n`;
+        }
+
+        const toolNames = formattedTools.map((t: any) => t.name);
+        const hasTerminalTool = toolNames.includes('terminal');
+        const looksLikeLocalAction = /\b(run|execute|executar|rode|rodar|script|helper|auxiliar|upload|envie|enviar|send|download|baixar|odysee|terminal|shell|command|comando)\b/i.test(prompt);
+        if (hasTerminalTool && looksLikeLocalAction) {
+          toolsBlock += 'The user request requires using the terminal tool. Use terminal now. Do not answer in text before calling terminal. A helper script name in quotes means discover/run it with terminal.\n\n';
+          devLog('chat.tool_routing_hint', { tool: 'terminal', reason: 'local_action_request' });
+        }
+      }
+      systemPrompt = toolsBlock + systemPrompt;
     }
 
     const finalPrompt = systemPrompt ? `${systemPrompt}\n${prompt}` : prompt;
+    devLog('chat.request.received', {
+      model: body.model,
+      stream: isStream,
+      mode: canUseDiffPrompt && lastUserContent ? 'diff' : 'full',
+      messageCount: messages.length,
+      roles: messages.map((m: any) => m.role),
+      toolCount: Array.isArray(bodyAny.tools) ? bodyAny.tools.length : 0,
+      promptChars: finalPrompt.length,
+      promptHash: hashText(finalPrompt),
+      promptSnippet: snippet(finalPrompt, 500),
+    });
 
     const isThinkingModel = body.model.includes('thinking');
     const isNewSession = !messages.some(m => m.role === 'assistant');
@@ -244,12 +386,15 @@ export async function chatCompletions(c: Context) {
     let retries = 3;
     while (retries > 0) {
       try {
+        devLog('chat.upstream.attempt', { model: body.model, attempt: 4 - retries, retriesRemaining: retries - 1 });
         const result = await createKimiStream(finalPrompt, isThinkingModel, body.model, isNewSession ? null : undefined);
         stream = result.stream;
         uiSessionId = result.uiSessionId;
+        devLog('chat.upstream.connected', { model: body.model, uiSessionId: uiSessionId ? '[present]' : '' });
         break; // Success
       } catch (err: any) {
         retries--;
+        devLog('chat.upstream.attempt_failed', { model: body.model, retriesLeft: retries, message: err?.message || String(err) });
         if (retries === 0) throw err;
         await new Promise(r => setTimeout(r, 1000));
       }
@@ -270,7 +415,11 @@ export async function chatCompletions(c: Context) {
       const MAX_AUTO_CONTINUE_TURNS = 5;
 
       while (autoContinueTurns < MAX_AUTO_CONTINUE_TURNS) {
-        const res = await consumeKimiStream(currentStream, toolParser, currentUiSessionId);
+        const res = await consumeKimiStream(currentStream, toolParser, currentUiSessionId, {
+          model: body.model,
+          completionId,
+          autoContinueTurns,
+        });
         textBuffer += res.textBuffer;
         reasoningBuffer += res.reasoningBuffer;
         toolCallsOut.push(...res.toolCallsOut);
@@ -317,6 +466,15 @@ export async function chatCompletions(c: Context) {
       if (reasoningBuffer) message.reasoning_content = reasoningBuffer;
       if (toolCallsOut.length) toolCallsOut.forEach((tc, idx) => tc.index = idx);
       if (toolCallsOut.length) message.tool_calls = toolCallsOut;
+
+      devLog('chat.response.complete', {
+        model: body.model,
+        stream: false,
+        contentChars: textBuffer.length,
+        reasoningChars: reasoningBuffer.length,
+        toolCalls: toolCallsOut.length,
+        finishReason: toolCallsOut.length ? 'tool_calls' : 'stop',
+      });
 
       return c.json({
         id: completionId,
@@ -377,9 +535,14 @@ export async function chatCompletions(c: Context) {
         const parser = new ConnectStreamParser();
         const toolParser = new StreamingToolParser();
         let currentTurnHasPause = false;
+        let streamedToolCallsThisTurn = 0;
 
         while (true) {
-          const { done, value } = await reader.read();
+          const { done, value } = await readWithTimeout(reader, STREAM_IDLE_TIMEOUT_MS, {
+            path: 'streaming',
+            completionId,
+            autoContinueTurns,
+          });
           if (done) break;
 
           const chunks = parser.feed(value);
@@ -387,6 +550,7 @@ export async function chatCompletions(c: Context) {
             // Extract session chat ID if returned
             if (msg.op === 'set' && msg.mask === 'chat.lastRequest' && msg.chat?.id) {
               currentUiSessionId = msg.chat.id;
+              updateCachedChatSessionId(currentUiSessionId, null);
             }
 
             // Track assistant message ID to update session parent
@@ -394,6 +558,7 @@ export async function chatCompletions(c: Context) {
               if (msg.message.role === 'assistant' && msg.message.id) {
                 assistantMessageId = msg.message.id;
                 updateSessionParent(currentUiSessionId, assistantMessageId);
+                updateCachedChatSessionId(currentUiSessionId, assistantMessageId);
               }
             }
 
@@ -433,6 +598,12 @@ export async function chatCompletions(c: Context) {
               }
 
               for (const tc of toolCalls) {
+                if (totalToolCallsEmitted + streamedToolCallsThisTurn >= MAX_TOOL_CALLS_PER_RESPONSE) {
+                  devLog('chat.tool_call.dropped_streaming', { name: tc.name, reason: 'max_tool_calls_per_response', max: MAX_TOOL_CALLS_PER_RESPONSE, completionId });
+                  continue;
+                }
+                const toolIndex = totalToolCallsEmitted + streamedToolCallsThisTurn;
+                streamedToolCallsThisTurn++;
                 await writeEvent({
                   id: completionId,
                   object: 'chat.completion.chunk',
@@ -440,7 +611,7 @@ export async function chatCompletions(c: Context) {
                   model: body.model,
                   choices: [makeChoice({
                     tool_calls: [{
-                      index: totalToolCallsEmitted + toolParser.getEmittedToolCallCount() - toolCalls.length + toolCalls.indexOf(tc),
+                      index: toolIndex,
                       id: tc.id,
                       type: 'function',
                       function: {
@@ -461,6 +632,12 @@ export async function chatCompletions(c: Context) {
           textStreamBuffer += remainingText;
         }
         for (const tc of remainingToolCalls) {
+          if (totalToolCallsEmitted + streamedToolCallsThisTurn >= MAX_TOOL_CALLS_PER_RESPONSE) {
+            devLog('chat.tool_call.dropped_streaming', { name: tc.name, reason: 'max_tool_calls_per_response', max: MAX_TOOL_CALLS_PER_RESPONSE, completionId });
+            continue;
+          }
+          const toolIndex = totalToolCallsEmitted + streamedToolCallsThisTurn;
+          streamedToolCallsThisTurn++;
           await writeEvent({
             id: completionId,
             object: 'chat.completion.chunk',
@@ -468,7 +645,7 @@ export async function chatCompletions(c: Context) {
             model: body.model,
             choices: [makeChoice({
               tool_calls: [{
-                index: totalToolCallsEmitted + toolParser.getEmittedToolCallCount() - remainingToolCalls.length + remainingToolCalls.indexOf(tc),
+                index: toolIndex,
                 id: tc.id,
                 type: 'function',
                 function: {
@@ -480,7 +657,7 @@ export async function chatCompletions(c: Context) {
           });
         }
 
-        lastToolParserEmittedCount = toolParser.getEmittedToolCallCount();
+        lastToolParserEmittedCount = streamedToolCallsThisTurn;
 
         // Check if currentTurn has the pause message
         if (isPausedMessage(textStreamBuffer)) {
@@ -541,6 +718,14 @@ export async function chatCompletions(c: Context) {
       };
 
       const finalFinishReason = totalToolCallsEmitted > 0 ? 'tool_calls' : 'stop';
+      devLog('chat.response.complete', {
+        model: body.model,
+        stream: true,
+        contentChars: textBuffer.length,
+        reasoningChars: reasoningBuffer.length,
+        toolCalls: totalToolCallsEmitted,
+        finishReason: finalFinishReason,
+      });
 
       // Send final finish reason and usage
       await writeEvent({
@@ -555,6 +740,7 @@ export async function chatCompletions(c: Context) {
     });
 
   } catch (err: any) {
+    devLog('chat.request.exception', { message: err?.message || String(err), stack: err?.stack });
     console.error('Error in chatCompletions:', err);
     return c.json({ error: { message: err.message } }, 500);
   }
